@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	"github.com/getsops/sops/v3/decrypt"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 // Decryptor decrypts a SOPS-encrypted config file and returns the plaintext bytes.
