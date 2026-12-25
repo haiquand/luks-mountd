@@ -123,8 +123,8 @@ func TestAuthMiddleware(t *testing.T) {
 	}
 
 	// Config unavailable error must not leak internal secret details.
-	const leaked = "SECRET_DECRYPT_MATERIAL_XYZ"
-	errSrv := newTestServer(fakeVerifier{err: fmt.Errorf("%w: %s", config.ErrSOPSDecryptFailed, leaked)}, svc, nil)
+	const leaked = "SECRET_CONFIG_MATERIAL_XYZ"
+	errSrv := newTestServer(fakeVerifier{err: fmt.Errorf("%w: %s", config.ErrConfigClosed, leaked)}, svc, nil)
 	rec := doReq(t, errSrv.Handler(), http.MethodGet, "/status", "Bearer "+validTestToken, nil)
 	assertJSONError(t, rec, http.StatusInternalServerError, "config_unavailable")
 	if strings.Contains(rec.Body.String(), leaked) {
@@ -243,8 +243,7 @@ func TestErrorMappingAndRedaction(t *testing.T) {
 		{"self_test_failed", storage.ErrSelfTestFailed, http.StatusUnprocessableEntity, "self_test_failed"},
 		{"sentinel_missing", storage.ErrSentinelMissing, http.StatusInternalServerError, "sentinel_missing"},
 		{"invalid_request", storage.ErrInvalidRequest, http.StatusBadRequest, "invalid_request"},
-		{"config_not_found", fmt.Errorf("%w: %s", config.ErrConfigNotFound, secretDetail), http.StatusInternalServerError, "config_unavailable"},
-		{"config_decrypt_failed", fmt.Errorf("%w: %s", config.ErrSOPSDecryptFailed, secretDetail), http.StatusInternalServerError, "config_unavailable"},
+		{"config_closed", fmt.Errorf("%w: %s", config.ErrConfigClosed, secretDetail), http.StatusInternalServerError, "config_unavailable"},
 		{"config_invalid", config.ErrInvalidConfig, http.StatusInternalServerError, "config_unavailable"},
 		{"unknown_error", errors.New(secretDetail), http.StatusInternalServerError, "internal_error"},
 	}

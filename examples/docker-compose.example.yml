@@ -7,26 +7,27 @@ services:
     network_mode: bridge
     ports:
       - "127.0.0.1:9090:9090"
+    env_file:
+      - .env
     environment:
-      LISTEN_ADDR: "0.0.0.0:9090"
-      MOUNT_TARGET: "/srv/cold-mount"
-      # Configure EXACTLY ONE of the following two variables:
-      # COLD_CONFIG_SOPS_FILE: "/etc/luks-mountd/config/cold-drive.sops.yaml"
-      COLD_CONFIG_SOPS_GLOB: "/etc/luks-mountd/config/*.sops.yaml"
-      SOPS_AGE_KEY_FILE: "/run/secrets/sops_age_key"
+      LUKS_UUID: "${LUKS_UUID}"
+      LUKS_PASSPHRASE: "${LUKS_PASSPHRASE}"
+      HELPER_TOKEN: "${HELPER_TOKEN}"
+      # Optional overrides (uncomment if needed):
+      # MOUNT_TARGET: "/mnt/cold"
+      # LISTEN_ADDR: "0.0.0.0:9090"
+      # MAPPER_NAME: "luks-cold"
+      # SMART_DEVICE_TYPE: "sat"
+      # SENTINEL_REL_PATH: "restic-repo/config"
     volumes:
       # Host mount point propagated with :rshared so unlock/mount is visible on host and peer containers.
       - type: bind
         source: /srv/cold-mount
-        target: /srv/cold-mount
+        target: /mnt/cold
         bind:
           propagation: rshared
-      # Read-only device access for cryptsetup, blkid, and SMART checks.
+      # Device access for cryptsetup, blkid, and SMART checks.
       - /dev:/dev
-      # Read-only encrypted configuration directory (e.g., synced by GitOps).
-      - /etc/luks-mountd/config:/etc/luks-mountd/config:ro
-      # Host age private key (ensure permissions are 0600 or 0400).
-      - /etc/luks-mountd/age.txt:/run/secrets/sops_age_key:ro
     healthcheck:
       test: ["/usr/local/bin/luks-mountd", "-healthcheck"]
       interval: 30s

@@ -12,11 +12,10 @@ coverage.out
 # Local secrets & environment files (safety net)
 .env
 .env.*
+!examples/.env.example
 *.age
 age.key
 *.sops.yaml
-!examples/*.sops.example.yaml
-!examples/.sops.example.yaml
 
 # IDE / OS
 .idea/

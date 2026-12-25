@@ -303,13 +303,8 @@ func mapError(err error) (int, string) {
 }
 
 func isConfigError(err error) bool {
-	return errors.Is(err, config.ErrConflictingConfigSource) ||
-		errors.Is(err, config.ErrMissingConfigSource) ||
-		errors.Is(err, config.ErrConfigNotFound) ||
-		errors.Is(err, config.ErrAmbiguousConfigGlob) ||
-		errors.Is(err, config.ErrConfigNotRegularFile) ||
-		errors.Is(err, config.ErrSOPSDecryptFailed) ||
-		errors.Is(err, config.ErrInvalidConfig)
+	return errors.Is(err, config.ErrInvalidConfig) ||
+		errors.Is(err, config.ErrConfigClosed)
 }
 
 func writeUnauthorized(w http.ResponseWriter) {

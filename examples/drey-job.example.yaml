@@ -4,10 +4,15 @@ schedule: "0 3 * * 0"
 
 env:
   MOUNTD_URL: "http://127.0.0.1:9090"
-  # Inject token from your orchestrator's secret store at runtime.
-  MOUNTD_TOKEN: "${COLD_MOUNTD_TOKEN}"
+  # Inject the same bearer token configured in HELPER_TOKEN / HELPER_TOKEN_FILE.
+  MOUNTD_TOKEN: "${HELPER_TOKEN}"
 
 steps:
+  - name: smart-check
+    run: |
+      curl -fsS "${MOUNTD_URL}/smart?fail_on_unhealthy=true" \
+        -H "Authorization: Bearer ${MOUNTD_TOKEN}" | jq .
+
   - name: mount-rw
     run: |
       curl -fsS -X POST "${MOUNTD_URL}/mount" \

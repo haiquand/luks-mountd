@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	defaultListenAddr = "127.0.0.1:9090"
-	mountInfoPath     = "/proc/self/mountinfo"
-	shutdownTimeout   = 30 * time.Second
+	defaultListenAddr  = "127.0.0.1:9090"
+	defaultMountTarget = "/mnt/cold"
+	mountInfoPath      = "/proc/self/mountinfo"
+	shutdownTimeout    = 30 * time.Second
 )
 
 func main() {
@@ -41,26 +42,14 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
-	mountTarget := strings.TrimSpace(os.Getenv("MOUNT_TARGET"))
-	if mountTarget == "" {
-		logger.Error("MOUNT_TARGET is required")
-		os.Exit(1)
-	}
+	mountTarget := envOrDefault("MOUNT_TARGET", defaultMountTarget)
 
-	src := config.SourceConfig{
-		File: os.Getenv(config.EnvConfigSOPSFile),
-		Glob: os.Getenv(config.EnvConfigSOPSGlob),
-	}
-	if err := config.ValidateSource(src); err != nil {
-		logger.Error("invalid config source", "error", err)
-		os.Exit(1)
-	}
-
-	loader, err := config.NewLoader(src, config.SOPSSDKDecryptor{})
+	loader, err := config.NewEnvLoader()
 	if err != nil {
-		logger.Error("failed to initialize config loader", "error", err)
+		logger.Error("failed to load configuration", "error", err)
 		os.Exit(1)
 	}
+	defer loader.Close()
 
 	mgr, err := storage.NewManager(storage.ManagerConfig{
 		MountTarget: mountTarget,
@@ -70,7 +59,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	runStartupChecks(logger, src, mountTarget)
+	runStartupChecks(logger, mountTarget)
 
 	api := server.New(loader, mgr, mgr, logger)
 	httpSrv := &http.Server{
@@ -78,7 +67,7 @@ func main() {
 		Handler:           api.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
-		// No short global WriteTimeout to accommodate long-running SMART polling in M2.
+		// No short global WriteTimeout to accommodate long-running SMART polling.
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -134,29 +123,7 @@ func runHealthcheck(listenAddr string) error {
 	return nil
 }
 
-func runStartupChecks(logger *slog.Logger, src config.SourceConfig, mountTarget string) {
-	keyFile := strings.TrimSpace(os.Getenv("SOPS_AGE_KEY_FILE"))
-	if keyFile == "" {
-		logger.Warn("SOPS_AGE_KEY_FILE is not set; sops decryption will rely on default key discovery")
-	} else if info, err := os.Stat(keyFile); err != nil {
-		logger.Warn("SOPS_AGE_KEY_FILE is not accessible", "path", keyFile, "error", err)
-	} else if info.Mode().Perm()&0o077 != 0 {
-		logger.Warn("SOPS_AGE_KEY_FILE permissions are too permissive; recommend 0600 or 0400",
-			"path", keyFile,
-			"mode", fmt.Sprintf("%04o", info.Mode().Perm()),
-		)
-	}
-
-	if strings.TrimSpace(src.Glob) != "" {
-		if _, err := config.ResolvePath(src); err != nil {
-			if errors.Is(err, config.ErrConfigNotFound) {
-				logger.Warn("config glob currently matches 0 files; waiting for GitOps sync", "glob", src.Glob)
-			} else {
-				logger.Warn("config glob check returned warning", "glob", src.Glob, "error", err)
-			}
-		}
-	}
-
+func runStartupChecks(logger *slog.Logger, mountTarget string) {
 	shared, err := storage.CheckSharedPropagation(mountInfoPath, mountTarget)
 	if err != nil {
 		logger.Warn("failed to inspect mount propagation", "mount_target", mountTarget, "error", err)

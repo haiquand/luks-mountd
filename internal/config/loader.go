@@ -4,247 +4,196 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
-	"time"
-
-	"go.yaml.in/yaml/v3"
 )
 
+// Environment variable names supported by luks-mountd.
 const (
-	// EnvConfigSOPSFile is the environment variable naming an explicit SOPS config file path.
-	EnvConfigSOPSFile = "COLD_CONFIG_SOPS_FILE"
-	// EnvConfigSOPSGlob is the environment variable naming a glob pattern for the SOPS config file.
-	EnvConfigSOPSGlob = "COLD_CONFIG_SOPS_GLOB"
+	EnvLUKSUUID        = "LUKS_UUID"
+	EnvLUKSPassphrase  = "LUKS_PASSPHRASE"
+	EnvHelperToken     = "HELPER_TOKEN"
+	EnvMapperName      = "MAPPER_NAME"
+	EnvSmartDeviceType = "SMART_DEVICE_TYPE"
+	EnvSentinelRelPath = "SENTINEL_REL_PATH"
 )
 
-// SourceConfig specifies how to locate the encrypted SOPS configuration file.
-// Exactly one of File or Glob must be set.
-type SourceConfig struct {
-	File string
-	Glob string
+// DriveConfig holds validated drive configuration. Sensitive fields are stored
+// as mutable byte slices and must be cleared with ClearSecrets once no longer needed.
+type DriveConfig struct {
+	LUKSUUID        string
+	MapperName      string
+	SmartDeviceType string
+	SentinelRelPath string
+	LUKSPassphrase  []byte
+	HelperToken     []byte
 }
 
-// ValidateSource ensures exactly one of File or Glob is configured.
-func ValidateSource(src SourceConfig) error {
-	file := strings.TrimSpace(src.File)
-	glob := strings.TrimSpace(src.Glob)
-	if file != "" && glob != "" {
-		return ErrConflictingConfigSource
+// ClearSecrets zeroes the backing arrays of sensitive byte slices and sets them to nil.
+func (c *DriveConfig) ClearSecrets() {
+	if c == nil {
+		return
 	}
-	if file == "" && glob == "" {
-		return ErrMissingConfigSource
+	if c.LUKSPassphrase != nil {
+		clear(c.LUKSPassphrase)
+		c.LUKSPassphrase = nil
 	}
-	return nil
-}
-
-// ResolvePath validates src and resolves it to exactly one existing regular file path.
-func ResolvePath(src SourceConfig) (string, error) {
-	resolved, _, err := resolvePathWithStat(src)
-	return resolved, err
-}
-
-func resolvePathWithStat(src SourceConfig) (string, os.FileInfo, error) {
-	if err := ValidateSource(src); err != nil {
-		return "", nil, err
-	}
-
-	file := strings.TrimSpace(src.File)
-	glob := strings.TrimSpace(src.Glob)
-
-	if file != "" {
-		info, err := os.Stat(file)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return "", nil, fmt.Errorf("%w: %s", ErrConfigNotFound, file)
-			}
-			return "", nil, fmt.Errorf("stat config file: %w", err)
-		}
-		if !info.Mode().IsRegular() {
-			return "", nil, fmt.Errorf("%w: %s", ErrConfigNotRegularFile, file)
-		}
-		return filepath.Clean(file), info, nil
-	}
-
-	matches, err := filepath.Glob(glob)
-	if err != nil {
-		return "", nil, fmt.Errorf("glob config file: %w", err)
-	}
-	switch len(matches) {
-	case 0:
-		return "", nil, fmt.Errorf("%w: %s", ErrConfigNotFound, glob)
-	case 1:
-		match := matches[0]
-		info, err := os.Stat(match)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return "", nil, fmt.Errorf("%w: %s", ErrConfigNotFound, match)
-			}
-			return "", nil, fmt.Errorf("stat config file: %w", err)
-		}
-		if !info.Mode().IsRegular() {
-			return "", nil, fmt.Errorf("%w: %s", ErrConfigNotRegularFile, match)
-		}
-		return filepath.Clean(match), info, nil
-	default:
-		return "", nil, fmt.Errorf("%w: matched %d files", ErrAmbiguousConfigGlob, len(matches))
+	if c.HelperToken != nil {
+		clear(c.HelperToken)
+		c.HelperToken = nil
 	}
 }
 
-type tokenCacheKey struct {
-	path    string
-	size    int64
-	modTime time.Time
+type driveMeta struct {
+	luksUUID        string
+	mapperName      string
+	smartDeviceType string
+	sentinelRelPath string
 }
 
-func newTokenCacheKey(resolvedPath string, info os.FileInfo) tokenCacheKey {
-	return tokenCacheKey{
-		path:    resolvedPath,
-		size:    info.Size(),
-		modTime: info.ModTime().UTC(),
-	}
-}
-
-// Loader decrypts, validates, and serves drive configuration on demand.
-// It caches only the SHA-256 digest of helper_token keyed by (path, size, modTime)
-// and never caches luks_passphrase.
+// Loader serves validated drive configuration loaded strictly from environment
+// variables (and optional *_FILE paths). It retains only the SHA-256 digest of
+// HELPER_TOKEN (never the plaintext token) and hands out isolated copies of
+// LUKS_PASSPHRASE on Load.
 type Loader struct {
-	src       SourceConfig
-	decryptor Decryptor
-
-	refreshMu sync.Mutex
-
-	cacheMu       sync.RWMutex
-	hasTokenCache bool
-	tokenCacheKey tokenCacheKey
-	tokenDigest   [sha256.Size]byte
+	mu          sync.RWMutex
+	closed      bool
+	meta        driveMeta
+	passphrase  []byte
+	tokenDigest [sha256.Size]byte
 }
 
-// NewLoader validates src and creates a Loader. If decryptor is nil,
-// SOPSSDKDecryptor is used.
-func NewLoader(src SourceConfig, decryptor Decryptor) (*Loader, error) {
-	if err := ValidateSource(src); err != nil {
+// NewEnvLoader loads and validates configuration from process environment
+// variables. It always unsets LUKS_PASSPHRASE and HELPER_TOKEN from the
+// process environment before returning so child processes never inherit them.
+func NewEnvLoader() (*Loader, error) {
+	defer func() {
+		_ = os.Unsetenv(EnvLUKSPassphrase)
+		_ = os.Unsetenv(EnvHelperToken)
+	}()
+	return NewLoaderFromEnv(os.Getenv)
+}
+
+// NewLoaderFromEnv loads and validates configuration using lookup (such as
+// os.Getenv). Plaintext helper_token is hashed with SHA-256 and cleared
+// immediately before returning.
+func NewLoaderFromEnv(lookup func(string) string) (*Loader, error) {
+	if lookup == nil {
+		return nil, fmt.Errorf("%w: env lookup function is nil", ErrInvalidConfig)
+	}
+
+	pass := copyEnvBytes(lookup(EnvLUKSPassphrase))
+	token := copyEnvBytes(lookup(EnvHelperToken))
+
+	cfg := DriveConfig{
+		LUKSUUID:        strings.TrimSpace(lookup(EnvLUKSUUID)),
+		MapperName:      strings.TrimSpace(lookup(EnvMapperName)),
+		SmartDeviceType: strings.TrimSpace(lookup(EnvSmartDeviceType)),
+		SentinelRelPath: lookup(EnvSentinelRelPath),
+		LUKSPassphrase:  pass,
+		HelperToken:     token,
+	}
+	defer cfg.ClearSecrets()
+
+	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if decryptor == nil {
-		decryptor = SOPSSDKDecryptor{}
-	}
+
+	tokenDigest := sha256.Sum256(cfg.HelperToken)
+	passOwned := make([]byte, len(cfg.LUKSPassphrase))
+	copy(passOwned, cfg.LUKSPassphrase)
+
 	return &Loader{
-		src: SourceConfig{
-			File: strings.TrimSpace(src.File),
-			Glob: strings.TrimSpace(src.Glob),
+		meta: driveMeta{
+			luksUUID:        cfg.LUKSUUID,
+			mapperName:      cfg.MapperName,
+			smartDeviceType: cfg.SmartDeviceType,
+			sentinelRelPath: cfg.SentinelRelPath,
 		},
-		decryptor: decryptor,
+		passphrase:  passOwned,
+		tokenDigest: tokenDigest,
 	}, nil
 }
 
-// VerifyToken verifies bearerToken against the helper_token SHA-256 digest using
-// constant-time comparison. On a cache miss or file metadata change it decrypts
-// the config, refreshes the digest cache, and clears all decrypted secrets before returning.
+func copyEnvBytes(val string) []byte {
+	if val == "" {
+		return nil
+	}
+	buf := make([]byte, len(val))
+	copy(buf, val)
+	return buf
+}
+
+// VerifyToken checks bearerToken against the stored SHA-256 digest of
+// helper_token using constant-time comparison.
 func (l *Loader) VerifyToken(ctx context.Context, bearerToken []byte) (bool, error) {
 	if len(bearerToken) == 0 {
 		return false, nil
 	}
-
-	resolved, info, err := resolvePathWithStat(l.src)
-	if err != nil {
-		return false, err
-	}
-	key := newTokenCacheKey(resolved, info)
 	candidate := sha256.Sum256(bearerToken)
 
-	if digest, ok := l.lookupTokenDigest(key); ok {
-		return subtle.ConstantTimeCompare(digest[:], candidate[:]) == 1, nil
+	l.mu.RLock()
+	if l.closed {
+		l.mu.RUnlock()
+		return false, ErrConfigClosed
 	}
+	digest := l.tokenDigest
+	l.mu.RUnlock()
 
-	// Serialize cache refreshes so concurrent cold calls perform a single decrypt.
-	l.refreshMu.Lock()
-	defer l.refreshMu.Unlock()
-
-	if digest, ok := l.lookupTokenDigest(key); ok {
-		return subtle.ConstantTimeCompare(digest[:], candidate[:]) == 1, nil
-	}
-
-	cfg, err := l.decryptAndValidate(ctx, resolved)
-	if err != nil {
-		return false, err
-	}
-	defer cfg.ClearSecrets()
-
-	digest := l.updateTokenCache(key, cfg.HelperToken)
 	return subtle.ConstantTimeCompare(digest[:], candidate[:]) == 1, nil
 }
 
-// Load decrypts and validates the configuration on demand, refreshing the
-// helper_token digest cache as a side effect. It never caches luks_passphrase.
-// Callers must defer cfg.ClearSecrets().
+// Load returns a DriveConfig containing an isolated copy of LUKSPassphrase
+// (HelperToken is omitted). Callers must defer cfg.ClearSecrets().
 func (l *Loader) Load(ctx context.Context) (*DriveConfig, error) {
-	resolved, info, err := resolvePathWithStat(l.src)
-	if err != nil {
-		return nil, err
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.closed {
+		return nil, ErrConfigClosed
 	}
-	key := newTokenCacheKey(resolved, info)
 
-	cfg, err := l.decryptAndValidate(ctx, resolved)
-	if err != nil {
-		return nil, err
-	}
-	l.updateTokenCache(key, cfg.HelperToken)
-	return cfg, nil
+	passCopy := make([]byte, len(l.passphrase))
+	copy(passCopy, l.passphrase)
+
+	return &DriveConfig{
+		LUKSUUID:        l.meta.luksUUID,
+		MapperName:      l.meta.mapperName,
+		SmartDeviceType: l.meta.smartDeviceType,
+		SentinelRelPath: l.meta.sentinelRelPath,
+		LUKSPassphrase:  passCopy,
+	}, nil
 }
 
-// LoadWithoutSecrets loads and validates the configuration on demand, refreshes
-// the helper_token digest cache, and clears all secrets before returning.
+// LoadWithoutSecrets returns non-sensitive drive configuration fields with both
+// secret slices set to nil.
 func (l *Loader) LoadWithoutSecrets(ctx context.Context) (*DriveConfig, error) {
-	cfg, err := l.Load(ctx)
-	if err != nil {
-		return nil, err
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.closed {
+		return nil, ErrConfigClosed
 	}
-	cfg.ClearSecrets()
-	return cfg, nil
+
+	return &DriveConfig{
+		LUKSUUID:        l.meta.luksUUID,
+		MapperName:      l.meta.mapperName,
+		SmartDeviceType: l.meta.smartDeviceType,
+		SentinelRelPath: l.meta.sentinelRelPath,
+	}, nil
 }
 
-func (l *Loader) lookupTokenDigest(key tokenCacheKey) ([sha256.Size]byte, bool) {
-	l.cacheMu.RLock()
-	defer l.cacheMu.RUnlock()
-	if l.hasTokenCache && l.tokenCacheKey == key {
-		return l.tokenDigest, true
+// Close zeroes the passphrase and token digest retained by Loader.
+func (l *Loader) Close() {
+	if l == nil {
+		return
 	}
-	return [sha256.Size]byte{}, false
-}
-
-func (l *Loader) updateTokenCache(key tokenCacheKey, helperToken []byte) [sha256.Size]byte {
-	digest := sha256.Sum256(helperToken)
-	l.cacheMu.Lock()
-	l.hasTokenCache = true
-	l.tokenCacheKey = key
-	l.tokenDigest = digest
-	l.cacheMu.Unlock()
-	return digest
-}
-
-func (l *Loader) decryptAndValidate(ctx context.Context, path string) (*DriveConfig, error) {
-	raw, err := l.decryptor.Decrypt(ctx, path)
-	if err != nil {
-		return nil, err
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.passphrase != nil {
+		clear(l.passphrase)
+		l.passphrase = nil
 	}
-	defer clear(raw)
-
-	var cfg DriveConfig
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		cfg.ClearSecrets()
-		if errors.Is(err, ErrInvalidConfig) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%w: invalid YAML syntax", ErrInvalidConfig)
-	}
-	if err := cfg.Validate(); err != nil {
-		cfg.ClearSecrets()
-		return nil, err
-	}
-	return &cfg, nil
+	clear(l.tokenDigest[:])
+	l.closed = true
 }
