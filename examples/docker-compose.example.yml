@@ -30,9 +30,3 @@ services:
       - /dev:/dev
       # Required if using POST /eject (writes "1" to /sys/block/<disk>/device/delete).
       - /sys:/sys
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/luks-mountd", "-healthcheck"]
-      interval: 30s
-      timeout: 5s
-      start_period: 10s
-      retries: 3
