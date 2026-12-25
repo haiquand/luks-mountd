@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -16,6 +17,8 @@ const (
 	byUUIDDir            = "/dev/disk/by-uuid"
 	mapperDir            = "/dev/mapper"
 )
+
+var safeDevRelPathRegexp = regexp.MustCompile(`^[a-zA-Z0-9._/-]+$`)
 
 // sysFS abstracts host filesystem and procfs probes so Manager operations can
 // be unit-tested without touching real block devices or /proc.
@@ -95,6 +98,63 @@ func verifyLUKSDevice(ctx context.Context, runner Runner, devicePath string) err
 		return fmt.Errorf("%w: unexpected filesystem type on %s", ErrNotLUKSDevice, devicePath)
 	}
 	return nil
+}
+
+// resolveLUKSDevice locates the block device matching uuid. It checks
+// /dev/disk/by-uuid/<uuid> first, and falls back to live `blkid -c /dev/null
+// -t UUID=<uuid> -o device` for systems without udev /dev/disk symlinks (such
+// as QNAP and other embedded Linux NAS hosts).
+func (m *Manager) resolveLUKSDevice(ctx context.Context, uuid string) (string, error) {
+	linkPath := filepath.Join(byUUIDDir, uuid)
+	exists, err := m.sys.DeviceExists(linkPath)
+	if err != nil {
+		return "", err
+	}
+	if exists {
+		return linkPath, nil
+	}
+
+	res, err := m.runner.Run(ctx, nil, "blkid", "-c", "/dev/null", "-t", "UUID="+uuid, "-o", "device")
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		if res.ExitCode == 2 {
+			return "", ErrTargetDiskNotPresent
+		}
+		return "", fmt.Errorf("blkid UUID lookup failed (exit %d)", res.ExitCode)
+	}
+
+	var matches []string
+	for _, line := range strings.Split(strings.TrimSpace(string(res.Stdout)), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			matches = append(matches, line)
+		}
+	}
+	if len(matches) == 0 {
+		return "", ErrTargetDiskNotPresent
+	}
+	if len(matches) > 1 {
+		return "", fmt.Errorf("ambiguous blkid matches (%d) for UUID %s", len(matches), uuid)
+	}
+
+	devPath := filepath.Clean(matches[0])
+	if !isSafeDevPath(devPath) {
+		return "", fmt.Errorf("unsafe block device path %q from blkid", devPath)
+	}
+	return devPath, nil
+}
+
+func isSafeDevPath(devPath string) bool {
+	if !strings.HasPrefix(devPath, "/dev/") {
+		return false
+	}
+	rel := strings.TrimPrefix(devPath, "/dev/")
+	if rel == "" || strings.Contains(rel, "..") {
+		return false
+	}
+	return safeDevRelPathRegexp.MatchString(rel)
 }
 
 func isLUKSOpen(ctx context.Context, runner Runner, mapperName string) (bool, error) {

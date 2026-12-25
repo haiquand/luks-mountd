@@ -162,14 +162,14 @@ func (m *Manager) Status(ctx context.Context) (StatusResult, error) {
 		return res, err
 	}
 
-	devicePath := filepath.Join(byUUIDDir, cfg.LUKSUUID)
 	mapperPath := filepath.Join(mapperDir, cfg.MapperName)
 
-	diskPresent, err := m.sys.DeviceExists(devicePath)
-	if err != nil {
+	_, err = m.resolveLUKSDevice(ctx, cfg.LUKSUUID)
+	if err == nil {
+		res.DiskPresent = true
+	} else if !errors.Is(err, ErrTargetDiskNotPresent) {
 		return res, err
 	}
-	res.DiskPresent = diskPresent
 
 	luksOpen, mapperMajor, mapperMinor, err := m.mapperState(ctx, mapperPath, cfg.MapperName)
 	if err != nil {
@@ -205,15 +205,11 @@ func (m *Manager) Mount(ctx context.Context, opts MountOptions) (MountResult, er
 	}
 	defer cfg.ClearSecrets()
 
-	devicePath := filepath.Join(byUUIDDir, cfg.LUKSUUID)
 	mapperPath := filepath.Join(mapperDir, cfg.MapperName)
 
-	diskPresent, err := m.sys.DeviceExists(devicePath)
+	devicePath, err := m.resolveLUKSDevice(ctx, cfg.LUKSUUID)
 	if err != nil {
 		return MountResult{}, err
-	}
-	if !diskPresent {
-		return MountResult{}, ErrTargetDiskNotPresent
 	}
 
 	if err := verifyLUKSDevice(ctx, m.runner, devicePath); err != nil {

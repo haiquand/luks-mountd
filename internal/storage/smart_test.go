@@ -113,10 +113,46 @@ func TestResolveParentDisk(t *testing.T) {
 
 	t.Run("missing disk", func(t *testing.T) {
 		sys := &fakeSysFS{diskExists: false}
-		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) { return CmdResult{}, nil }}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			if cmd.name == "blkid" && slices.Equal(cmd.args, []string{"-c", "/dev/null", "-t", "UUID=" + testUUID, "-o", "device"}) {
+				return CmdResult{ExitCode: 2}, errors.New("exit status 2")
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
 		mgr := newSmartTestManager(t, "", sys, runner)
 		if _, err := mgr.ResolveParentDisk(context.Background(), testUUID); !errors.Is(err, ErrTargetDiskNotPresent) {
 			t.Fatalf("expected ErrTargetDiskNotPresent, got %v", err)
+		}
+	})
+
+	t.Run("fallback to blkid when /dev/disk/by-uuid is absent (embedded NAS)", func(t *testing.T) {
+		sys := &fakeSysFS{diskExists: false, resolvedLink: "/dev/sdb1"}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			if cmd.name == "blkid" && slices.Equal(cmd.args, []string{"-c", "/dev/null", "-t", "UUID=" + testUUID, "-o", "device"}) {
+				return CmdResult{Stdout: []byte("/dev/sdb1\n")}, nil
+			}
+			if cmd.name == "lsblk" && slices.Equal(cmd.args, []string{"-d", "-no", "PKNAME", "/dev/sdb1"}) {
+				return CmdResult{Stdout: []byte("sdb\n")}, nil
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+		mgr := newSmartTestManager(t, "", sys, runner)
+		disk, err := mgr.ResolveParentDisk(context.Background(), testUUID)
+		if err != nil || disk != "/dev/sdb" {
+			t.Fatalf("got (%q, %v), want (/dev/sdb, nil)", disk, err)
+		}
+	})
+
+	t.Run("blkid fallback rejects ambiguous or unsafe paths", func(t *testing.T) {
+		for _, out := range []string{"/dev/sdb1\n/dev/sdc1\n", "/tmp/evil\n", "/dev/../etc/passwd\n"} {
+			sys := &fakeSysFS{diskExists: false}
+			runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+				return CmdResult{Stdout: []byte(out)}, nil
+			}}
+			mgr := newSmartTestManager(t, "", sys, runner)
+			if _, err := mgr.ResolveParentDisk(context.Background(), testUUID); err == nil {
+				t.Errorf("expected error for blkid output %q", out)
+			}
 		}
 	})
 

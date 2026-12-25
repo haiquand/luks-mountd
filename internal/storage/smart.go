@@ -108,24 +108,20 @@ func (o *smartctlOutput) hasValidControlJSON() bool {
 	return o.hasValidSMARTData() || o.ATASmartData != nil || o.ATASmartSelfTestLog != nil
 }
 
-// ResolveParentDisk resolves /dev/disk/by-uuid/<uuid> to its parent whole-disk
-// block device path (e.g. /dev/sda or /dev/nvme0n1).
+// ResolveParentDisk resolves the LUKS device matching uuid to its parent
+// whole-disk block device path (e.g. /dev/sda or /dev/nvme0n1).
 func (m *Manager) ResolveParentDisk(ctx context.Context, uuid string) (string, error) {
-	linkPath := filepath.Join(byUUIDDir, uuid)
-	exists, err := m.sys.DeviceExists(linkPath)
+	devicePath, err := m.resolveLUKSDevice(ctx, uuid)
 	if err != nil {
 		return "", err
 	}
-	if !exists {
-		return "", ErrTargetDiskNotPresent
-	}
 
-	realDev, err := m.sys.EvalSymlinks(linkPath)
+	realDev, err := m.sys.EvalSymlinks(devicePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", ErrTargetDiskNotPresent
 		}
-		return "", fmt.Errorf("resolve symlink for %s: %w", linkPath, err)
+		return "", fmt.Errorf("resolve symlink for %s: %w", devicePath, err)
 	}
 
 	res, err := m.runner.Run(ctx, nil, "lsblk", "-d", "-no", "PKNAME", realDev)
