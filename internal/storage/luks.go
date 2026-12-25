@@ -29,6 +29,7 @@ type sysFS interface {
 	BlockDeviceNumbers(path string) (major uint32, minor uint32, err error)
 	ReadMountInfo() ([]MountInfoEntry, error)
 	CheckSentinel(mountTarget, relPath string) (bool, error)
+	DeleteBlockDevice(pkname string) error
 }
 
 type osSysFS struct {
@@ -76,6 +77,25 @@ func (s osSysFS) ReadMountInfo() ([]MountInfoEntry, error) {
 
 func (s osSysFS) CheckSentinel(mountTarget, relPath string) (bool, error) {
 	return checkSentinelWithOpenRoot(mountTarget, relPath)
+}
+
+func (s osSysFS) DeleteBlockDevice(pkname string) error {
+	if !isSafeDevName(pkname) {
+		return fmt.Errorf("invalid block device name %q", pkname)
+	}
+	sysDeletePath := filepath.Join("/sys/block", pkname, "device", "delete")
+	f, err := os.OpenFile(sysDeletePath, os.O_WRONLY, 0)
+	if err != nil {
+		return fmt.Errorf("open sysfs delete %s: %w", sysDeletePath, err)
+	}
+	if _, err := f.Write([]byte("1")); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write sysfs delete %s: %w", sysDeletePath, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close sysfs delete %s: %w", sysDeletePath, err)
+	}
+	return nil
 }
 
 // Linux dev_t encoding (matches glibc sys/sysmacros.h).

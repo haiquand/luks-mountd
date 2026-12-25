@@ -19,6 +19,7 @@ const (
 	defaultRetryInterval          = 2 * time.Second
 	defaultSMARTShortPollInterval = 15 * time.Second
 	defaultSMARTLongPollInterval  = 60 * time.Second
+	defaultIdleSpindownDelay      = 10 * time.Minute
 )
 
 // ConfigLoader loads validated drive configuration from encrypted storage.
@@ -35,11 +36,13 @@ type ManagerConfig struct {
 	RetryInterval          time.Duration
 	SMARTShortPollInterval time.Duration
 	SMARTLongPollInterval  time.Duration
+	IdleSpindownDelay      time.Duration
+	DisableIdleSpindown    bool
 	Logger                 *slog.Logger
 }
 
-// Manager coordinates LUKS unlock/lock, mount/remount/unmount, and SMART
-// operations for a single configured cold-backup drive.
+// Manager coordinates LUKS unlock/lock, mount/remount/unmount, SMART,
+// explicit eject, and idle auto-spindown for a single cold-backup drive.
 type Manager struct {
 	mountTarget            string
 	loader                 ConfigLoader
@@ -50,10 +53,18 @@ type Manager struct {
 	retryInterval          time.Duration
 	smartShortPollInterval time.Duration
 	smartLongPollInterval  time.Duration
+	idleSpindownDelay      time.Duration
+	disableIdleSpindown    bool
 
 	opMu            sync.Mutex
 	smartMu         sync.Mutex
 	smartTestActive bool
+
+	idleMu     sync.Mutex
+	idleTimer  *time.Timer
+	idleGen    uint64
+	idleClosed bool
+	idleWg     sync.WaitGroup
 }
 
 func (m *Manager) log() *slog.Logger {
@@ -100,6 +111,11 @@ func NewManager(cfg ManagerConfig, loader ConfigLoader, runner Runner) (*Manager
 		longPoll = defaultSMARTLongPollInterval
 	}
 
+	idleDelay := cfg.IdleSpindownDelay
+	if idleDelay <= 0 {
+		idleDelay = defaultIdleSpindownDelay
+	}
+
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -115,7 +131,143 @@ func NewManager(cfg ManagerConfig, loader ConfigLoader, runner Runner) (*Manager
 		retryInterval:          retryInterval,
 		smartShortPollInterval: shortPoll,
 		smartLongPollInterval:  longPoll,
+		idleSpindownDelay:      idleDelay,
+		disableIdleSpindown:    cfg.DisableIdleSpindown,
 	}, nil
+}
+
+// CancelIdleSpindown stops any active post-unmount idle spindown timer.
+func (m *Manager) CancelIdleSpindown() {
+	m.idleMu.Lock()
+	m.idleGen++
+	canceled := false
+	if m.idleTimer != nil {
+		if m.idleTimer.Stop() {
+			m.idleWg.Done()
+		}
+		m.idleTimer = nil
+		canceled = true
+	}
+	m.idleMu.Unlock()
+	if canceled {
+		m.log().Info("cancelled idle spindown timer")
+	}
+}
+
+// Close cancels any pending idle spindown timer and waits for an in-flight
+// idle spindown callback to finish cleanly.
+func (m *Manager) Close() {
+	m.idleMu.Lock()
+	m.idleClosed = true
+	m.idleGen++
+	if m.idleTimer != nil {
+		if m.idleTimer.Stop() {
+			m.idleWg.Done()
+		}
+		m.idleTimer = nil
+	}
+	m.idleMu.Unlock()
+	m.idleWg.Wait()
+}
+
+func (m *Manager) scheduleIdleSpindown() {
+	if m.disableIdleSpindown || m.idleSpindownDelay <= 0 {
+		return
+	}
+	m.idleMu.Lock()
+	if m.idleClosed {
+		m.idleMu.Unlock()
+		return
+	}
+	if m.idleTimer != nil {
+		if m.idleTimer.Stop() {
+			m.idleWg.Done()
+		}
+		m.idleTimer = nil
+	}
+	m.idleGen++
+	gen := m.idleGen
+	delay := m.idleSpindownDelay
+	m.idleWg.Add(1)
+	m.idleTimer = time.AfterFunc(delay, func() {
+		defer m.idleWg.Done()
+		m.runIdleSpindown(gen)
+	})
+	m.idleMu.Unlock()
+	m.log().Info("scheduled idle spindown", "delay", delay.String())
+}
+
+func (m *Manager) isCurrentIdleGen(gen uint64) bool {
+	m.idleMu.Lock()
+	defer m.idleMu.Unlock()
+	return !m.idleClosed && m.idleGen == gen
+}
+
+func (m *Manager) runIdleSpindown(gen uint64) {
+	if !m.isCurrentIdleGen(gen) {
+		return
+	}
+	if !m.opMu.TryLock() {
+		m.log().Info("skipping idle spindown: storage operation in progress")
+		return
+	}
+	defer m.opMu.Unlock()
+
+	m.idleMu.Lock()
+	if m.idleClosed || m.idleGen != gen {
+		m.idleMu.Unlock()
+		return
+	}
+	m.idleTimer = nil
+	m.idleMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cfg, err := m.loader.LoadWithoutSecrets(ctx)
+	if err != nil {
+		m.log().Warn("skipping idle spindown: failed to load config", "error", err)
+		return
+	}
+
+	mapperPath := filepath.Join(mapperDir, cfg.MapperName)
+	id, err := m.mapperState(ctx, mapperPath, cfg.MapperName)
+	if err != nil {
+		m.log().Warn("skipping idle spindown: failed to inspect LUKS state", "mapper", cfg.MapperName, "error", err)
+		return
+	}
+	if id.open {
+		m.log().Warn("aborting idle spindown: LUKS device is open", "mapper", cfg.MapperName)
+		return
+	}
+
+	entries, err := m.sys.ReadMountInfo()
+	if err != nil {
+		m.log().Warn("skipping idle spindown: failed to read mountinfo", "error", err)
+		return
+	}
+	state, _ := inspectMountAtTarget(entries, m.mountTarget, id)
+	if state == mountStateOurs {
+		m.log().Warn("aborting idle spindown: target is still mounted", "mount_target", m.mountTarget, "mapper", cfg.MapperName)
+		return
+	}
+
+	disk, err := m.ResolveParentDisk(ctx, cfg.LUKSUUID)
+	if err != nil {
+		if errors.Is(err, ErrTargetDiskNotPresent) {
+			m.log().Info("skipping idle spindown: target disk not present")
+			return
+		}
+		m.log().Warn("skipping idle spindown: failed to resolve parent disk", "error", err)
+		return
+	}
+
+	if _, verified, err := m.spindownDisk(ctx, cfg.SmartDeviceType, disk); err != nil {
+		m.log().Warn("idle spindown failed", "device", disk, "error", err)
+		return
+	} else {
+		m.log().Info("idle spindown completed", "device", disk, "standby_verified", verified)
+	}
 }
 
 type mountState int
@@ -203,6 +355,7 @@ func (m *Manager) mapperState(ctx context.Context, mapperPath, mapperName string
 // Status returns the current read-only state of the target disk, LUKS mapping,
 // and mount point without acquiring opMu.
 func (m *Manager) Status(ctx context.Context) (StatusResult, error) {
+	m.CancelIdleSpindown()
 	res := StatusResult{
 		MountTarget: m.mountTarget,
 	}
@@ -244,6 +397,7 @@ func (m *Manager) Status(ctx context.Context) (StatusResult, error) {
 // with the requested mode, verifies mountinfo and optional sentinel file, and
 // rolls back cleanly on any failure.
 func (m *Manager) Mount(ctx context.Context, opts MountOptions) (MountResult, error) {
+	m.CancelIdleSpindown()
 	if !m.opMu.TryLock() {
 		return MountResult{}, ErrOperationInProgress
 	}
@@ -392,6 +546,7 @@ func (m *Manager) Mount(ctx context.Context, opts MountOptions) (MountResult, er
 // RemountRO flushes the mounted target filesystem, unmounts it with retries,
 // remounts it read-only, and verifies the resulting mode via mountinfo.
 func (m *Manager) RemountRO(ctx context.Context) (RemountResult, error) {
+	m.CancelIdleSpindown()
 	if !m.opMu.TryLock() {
 		return RemountResult{}, ErrOperationInProgress
 	}
@@ -454,10 +609,17 @@ func (m *Manager) RemountRO(ctx context.Context) (RemountResult, error) {
 // Unmount idempotently flushes and unmounts the target mapper (only when it is
 // the topmost mount matching this mapper's major:minor) and closes the LUKS mapping.
 func (m *Manager) Unmount(ctx context.Context) (UnmountResult, error) {
+	m.CancelIdleSpindown()
 	if !m.opMu.TryLock() {
 		return UnmountResult{}, ErrOperationInProgress
 	}
-	defer m.opMu.Unlock()
+	scheduleSpindown := false
+	defer func() {
+		m.opMu.Unlock()
+		if scheduleSpindown {
+			m.scheduleIdleSpindown()
+		}
+	}()
 
 	cfg, err := m.loader.LoadWithoutSecrets(ctx)
 	if err != nil {
@@ -478,6 +640,7 @@ func (m *Manager) Unmount(ctx context.Context) (UnmountResult, error) {
 
 	if state != mountStateOurs && !id.open {
 		m.log().Info("already unmounted", "mount_target", m.mountTarget, "mapper", cfg.MapperName)
+		scheduleSpindown = true
 		return UnmountResult{Status: "already_unmounted"}, nil
 	}
 
@@ -500,5 +663,97 @@ func (m *Manager) Unmount(ctx context.Context) (UnmountResult, error) {
 	}
 
 	m.log().Info("unmount completed", "mapper", cfg.MapperName, "mount_target", m.mountTarget)
+	scheduleSpindown = true
 	return UnmountResult{Status: "unmounted"}, nil
+}
+
+// Eject safely flushes/unmounts the target mapper (if mounted), closes LUKS
+// (if open), double-checks both states, spins down the physical disk (L1), and
+// removes the kernel block device via sysfs delete (L2).
+func (m *Manager) Eject(ctx context.Context) (EjectResult, error) {
+	m.CancelIdleSpindown()
+	if !m.opMu.TryLock() {
+		return EjectResult{}, ErrOperationInProgress
+	}
+	defer m.opMu.Unlock()
+
+	cfg, err := m.loader.LoadWithoutSecrets(ctx)
+	if err != nil {
+		return EjectResult{}, err
+	}
+
+	disk, err := m.ResolveParentDisk(ctx, cfg.LUKSUUID)
+	if err != nil {
+		return EjectResult{}, err
+	}
+	pkname := filepath.Base(disk)
+	if !isSafeDevName(pkname) {
+		return EjectResult{}, fmt.Errorf("invalid parent device name %q", pkname)
+	}
+
+	mapperPath := filepath.Join(mapperDir, cfg.MapperName)
+	id, err := m.mapperState(ctx, mapperPath, cfg.MapperName)
+	if err != nil {
+		return EjectResult{}, err
+	}
+	entries, err := m.sys.ReadMountInfo()
+	if err != nil {
+		return EjectResult{}, err
+	}
+	state, _ := inspectMountAtTarget(entries, m.mountTarget, id)
+
+	if state == mountStateOurs {
+		m.log().Info("eject syncing filesystem", "mount_target", m.mountTarget, "device", disk)
+		if err := syncFilesystem(ctx, m.runner, m.mountTarget); err != nil {
+			return EjectResult{}, err
+		}
+		m.log().Info("eject unmounting target", "mount_target", m.mountTarget, "mapper", cfg.MapperName, "device", disk)
+		if err := umountWithRetry(ctx, m.runner, m.log(), m.mountTarget, m.retryCount, m.retryInterval); err != nil {
+			return EjectResult{}, err
+		}
+	}
+
+	if id.open {
+		m.log().Info("eject closing LUKS device", "mapper", cfg.MapperName, "device", disk)
+		if err := closeLUKSWithRetry(ctx, m.runner, m.log(), cfg.MapperName, m.retryCount, m.retryInterval); err != nil {
+			return EjectResult{}, err
+		}
+	}
+
+	// Secondary verification before spinning down or deleting the block device.
+	stillOpen, err := isLUKSOpen(ctx, m.runner, cfg.MapperName)
+	if err != nil {
+		return EjectResult{}, err
+	}
+	if stillOpen {
+		return EjectResult{}, fmt.Errorf("%w: LUKS device %s is still open", ErrTargetBusy, cfg.MapperName)
+	}
+	verifyEntries, err := m.sys.ReadMountInfo()
+	if err != nil {
+		return EjectResult{}, err
+	}
+	if verifyState, _ := inspectMountAtTarget(verifyEntries, m.mountTarget, id); verifyState == mountStateOurs {
+		return EjectResult{}, fmt.Errorf("%w: %s is still mounted", ErrTargetBusy, m.mountTarget)
+	}
+
+	effectiveType, verified, err := m.spindownDisk(ctx, cfg.SmartDeviceType, disk)
+	if err != nil {
+		return EjectResult{}, err
+	}
+
+	if err := m.sys.DeleteBlockDevice(pkname); err != nil {
+		return EjectResult{}, err
+	}
+	m.log().Info("ejected block device",
+		"device", disk,
+		"pkname", pkname,
+		"device_type", effectiveType,
+		"standby_verified", verified,
+	)
+
+	return EjectResult{
+		Status:          "ejected",
+		Device:          disk,
+		StandbyVerified: verified,
+	}, nil
 }

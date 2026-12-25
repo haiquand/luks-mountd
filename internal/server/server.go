@@ -30,6 +30,7 @@ type StorageService interface {
 	Mount(ctx context.Context, opts storage.MountOptions) (storage.MountResult, error)
 	RemountRO(ctx context.Context) (storage.RemountResult, error)
 	Unmount(ctx context.Context) (storage.UnmountResult, error)
+	Eject(ctx context.Context) (storage.EjectResult, error)
 }
 
 // SMARTService is reserved for M2 SMART health and self-test endpoints.
@@ -75,6 +76,7 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /mount", s.withAudit(s.requireAuth(http.HandlerFunc(s.handleMount))))
 	s.mux.Handle("POST /remount-ro", s.withAudit(s.requireAuth(http.HandlerFunc(s.handleRemountRO))))
 	s.mux.Handle("POST /unmount", s.withAudit(s.requireAuth(http.HandlerFunc(s.handleUnmount))))
+	s.mux.Handle("POST /eject", s.withAudit(s.requireAuth(http.HandlerFunc(s.handleEject))))
 	s.mux.Handle("GET /smart", s.withAudit(s.requireAuth(http.HandlerFunc(s.handleSMART))))
 	s.mux.Handle("POST /smart/test", s.withAudit(s.requireAuth(http.HandlerFunc(s.handleSMARTTest))))
 }
@@ -226,6 +228,15 @@ func (s *Server) handleRemountRO(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUnmount(w http.ResponseWriter, r *http.Request) {
 	res, err := s.storage.Unmount(r.Context())
+	if err != nil {
+		s.handleOpError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleEject(w http.ResponseWriter, r *http.Request) {
+	res, err := s.storage.Eject(r.Context())
 	if err != nil {
 		s.handleOpError(w, r, err)
 		return

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/haiquand/luks-mountd/internal/config"
 )
@@ -79,6 +80,8 @@ type fakeSysFS struct {
 	mountErr     error
 	sentinelOK   bool
 	sentinelErr  error
+	deletedDevs  []string
+	deleteErr    error
 }
 
 func (s *fakeSysFS) DeviceExists(path string) (bool, error) {
@@ -123,6 +126,16 @@ func (s *fakeSysFS) CheckSentinel(mountTarget, relPath string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.sentinelOK, s.sentinelErr
+}
+
+func (s *fakeSysFS) DeleteBlockDevice(pkname string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	s.deletedDevs = append(s.deletedDevs, pkname)
+	return nil
 }
 
 type fakeRunner struct {
@@ -1035,4 +1048,292 @@ func TestManagerStructuredLoggingAndRedaction(t *testing.T) {
 		}
 	}
 	runner.assertSafeCommands(t)
+}
+
+func TestManagerEject(t *testing.T) {
+	t.Parallel()
+
+	t.Run("full eject unmounts closes verifies standby and deletes block device", func(t *testing.T) {
+		sys := &fakeSysFS{
+			diskExists:   true,
+			resolvedLink: "/dev/sdb1",
+			mapperMajor:  253,
+			mapperMinor:  3,
+			mounts:       []MountInfoEntry{bindBaseEntry(), mapperMountEntry("rw")},
+		}
+		luksOpen := true
+		var seq []string
+		var seqMu sync.Mutex
+		record := func(s string) {
+			seqMu.Lock()
+			seq = append(seq, s)
+			seqMu.Unlock()
+		}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			switch cmd.name {
+			case "lsblk":
+				return CmdResult{Stdout: []byte("sdb\n")}, nil
+			case "cryptsetup":
+				if cmd.args[0] == "status" {
+					if luksOpen {
+						return CmdResult{ExitCode: 0}, nil
+					}
+					return CmdResult{ExitCode: 4}, errors.New("inactive")
+				}
+				record("cryptsetup close")
+				luksOpen = false
+				return CmdResult{}, nil
+			case "sync":
+				record("sync")
+				return CmdResult{}, nil
+			case "umount":
+				record("umount")
+				sys.mounts = []MountInfoEntry{bindBaseEntry()}
+				return CmdResult{}, nil
+			case "smartctl":
+				if slices.Contains(cmd.args, "-s") {
+					if !slices.Contains(cmd.args, "-d") {
+						record("standby probe")
+						return CmdResult{ExitCode: smartBitSomeCmdFail}, errors.New("exit 4")
+					}
+					record("standby sat")
+					return CmdResult{ExitCode: 0}, nil
+				}
+				if slices.Contains(cmd.args, "-n") {
+					if !slices.Equal(cmd.args[:2], []string{"-d", "sat"}) {
+						t.Errorf("standby verify must preserve -d sat, got %v", cmd.args)
+					}
+					record("standby verify")
+					return CmdResult{ExitCode: 2}, errors.New("drive in standby")
+				}
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+
+		mgr, _ := newTestManager(t, "", sys, runner)
+		mgr.loader = &fakeLoader{cfg: func() *config.DriveConfig {
+			return &config.DriveConfig{LUKSUUID: testUUID, MapperName: testMapperName, SmartDeviceType: "auto", LUKSPassphrase: []byte(testPassphrase), HelperToken: []byte(testToken)}
+		}}
+		res, err := mgr.Eject(context.Background())
+		if err != nil {
+			t.Fatalf("Eject failed: %v", err)
+		}
+		if res.Status != "ejected" || res.Device != "/dev/sdb" || !res.StandbyVerified {
+			t.Fatalf("unexpected EjectResult: %+v", res)
+		}
+		wantSeq := []string{"sync", "umount", "cryptsetup close", "standby probe", "standby sat", "standby verify"}
+		if !slices.Equal(seq, wantSeq) {
+			t.Fatalf("sequence = %v, want %v", seq, wantSeq)
+		}
+		if !slices.Equal(sys.deletedDevs, []string{"sdb"}) {
+			t.Fatalf("deletedDevs = %v, want [sdb]", sys.deletedDevs)
+		}
+		runner.assertSafeCommands(t)
+	})
+
+	t.Run("umount busy aborts before standby or delete", func(t *testing.T) {
+		sys := &fakeSysFS{
+			diskExists:   true,
+			resolvedLink: "/dev/sdb1",
+			mapperMajor:  253,
+			mapperMinor:  3,
+			mounts:       []MountInfoEntry{mapperMountEntry("rw")},
+		}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			switch cmd.name {
+			case "lsblk":
+				return CmdResult{Stdout: []byte("sdb\n")}, nil
+			case "cryptsetup":
+				if cmd.args[0] == "status" {
+					return CmdResult{ExitCode: 0}, nil
+				}
+				t.Errorf("cryptsetup close must not run while umount fails")
+			case "sync":
+				return CmdResult{}, nil
+			case "umount":
+				return CmdResult{ExitCode: 32}, errors.New("busy")
+			case "smartctl":
+				t.Errorf("smartctl standby must not run when umount fails")
+			}
+			return CmdResult{}, nil
+		}}
+		mgr, _ := newTestManager(t, "", sys, runner)
+		if _, err := mgr.Eject(context.Background()); !errors.Is(err, ErrTargetBusy) {
+			t.Fatalf("expected ErrTargetBusy, got %v", err)
+		}
+		if len(sys.deletedDevs) != 0 {
+			t.Fatalf("must not delete block device when umount is busy")
+		}
+		runner.assertSafeCommands(t)
+	})
+
+	t.Run("spindown failure aborts before delete", func(t *testing.T) {
+		sys := &fakeSysFS{diskExists: true, resolvedLink: "/dev/sdb1"}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			switch cmd.name {
+			case "lsblk":
+				return CmdResult{Stdout: []byte("sdb\n")}, nil
+			case "cryptsetup":
+				return CmdResult{ExitCode: 4}, errors.New("inactive")
+			case "smartctl":
+				return CmdResult{ExitCode: 1}, errors.New("standby failed")
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+		mgr, _ := newTestManager(t, "", sys, runner)
+		if _, err := mgr.Eject(context.Background()); err == nil {
+			t.Fatal("expected error when spindown fails")
+		}
+		if len(sys.deletedDevs) != 0 {
+			t.Fatalf("must not delete block device when spindown fails")
+		}
+	})
+
+	t.Run("missing disk returns ErrTargetDiskNotPresent", func(t *testing.T) {
+		sys := &fakeSysFS{diskExists: false}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			if cmd.name == "blkid" {
+				return CmdResult{ExitCode: 2}, errors.New("not found")
+			}
+			return CmdResult{}, nil
+		}}
+		mgr, _ := newTestManager(t, "", sys, runner)
+		if _, err := mgr.Eject(context.Background()); !errors.Is(err, ErrTargetDiskNotPresent) {
+			t.Fatalf("expected ErrTargetDiskNotPresent, got %v", err)
+		}
+	})
+}
+
+func TestManagerIdleSpindown(t *testing.T) {
+	t.Parallel()
+
+	newIdleMgr := func(delay time.Duration, sys *fakeSysFS, runner *fakeRunner) *Manager {
+		loader := newFakeLoader("")
+		mgr, err := NewManager(ManagerConfig{
+			MountTarget:       testMountTarget,
+			RetryCount:        1,
+			RetryInterval:     0,
+			IdleSpindownDelay: delay,
+		}, loader, runner)
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.sys = sys
+		return mgr
+	}
+
+	t.Run("unmount triggers standby after idle delay", func(t *testing.T) {
+		sys := &fakeSysFS{diskExists: true, resolvedLink: "/dev/sdb1"}
+		standbyDone := make(chan struct{}, 1)
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			switch cmd.name {
+			case "cryptsetup":
+				return CmdResult{ExitCode: 4}, errors.New("inactive")
+			case "lsblk":
+				return CmdResult{Stdout: []byte("sdb\n")}, nil
+			case "smartctl":
+				if slices.Contains(cmd.args, "-s") {
+					return CmdResult{ExitCode: 0}, nil
+				}
+				if slices.Contains(cmd.args, "-n") {
+					select {
+					case standbyDone <- struct{}{}:
+					default:
+					}
+					return CmdResult{ExitCode: 2}, errors.New("standby")
+				}
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+		mgr := newIdleMgr(25*time.Millisecond, sys, runner)
+		defer mgr.Close()
+
+		if _, err := mgr.Unmount(context.Background()); err != nil {
+			t.Fatalf("Unmount: %v", err)
+		}
+
+		select {
+		case <-standbyDone:
+		case <-time.After(1 * time.Second):
+			t.Fatal("timed out waiting for idle spindown")
+		}
+	})
+
+	t.Run("Status cancels pending idle spindown", func(t *testing.T) {
+		sys := &fakeSysFS{diskExists: true, resolvedLink: "/dev/sdb1"}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			switch cmd.name {
+			case "cryptsetup":
+				return CmdResult{ExitCode: 4}, errors.New("inactive")
+			case "smartctl":
+				t.Errorf("smartctl standby must not run after Status cancelled timer")
+				return CmdResult{}, nil
+			}
+			return CmdResult{}, nil
+		}}
+		mgr := newIdleMgr(50*time.Millisecond, sys, runner)
+		defer mgr.Close()
+
+		if _, err := mgr.Unmount(context.Background()); err != nil {
+			t.Fatalf("Unmount: %v", err)
+		}
+		if _, err := mgr.Status(context.Background()); err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if runner.countCmd("smartctl") != 0 {
+			t.Fatalf("expected 0 smartctl calls after cancel, got %d", runner.countCmd("smartctl"))
+		}
+	})
+
+	t.Run("aborts spindown if LUKS opened before timer fires", func(t *testing.T) {
+		sys := &fakeSysFS{diskExists: true, resolvedLink: "/dev/sdb1", mapperMajor: 253, mapperMinor: 3}
+		luksOpen := false
+		var mu sync.Mutex
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			switch cmd.name {
+			case "cryptsetup":
+				mu.Lock()
+				open := luksOpen
+				mu.Unlock()
+				if open {
+					return CmdResult{ExitCode: 0}, nil
+				}
+				return CmdResult{ExitCode: 4}, errors.New("inactive")
+			case "smartctl":
+				t.Errorf("smartctl standby must NEVER run while LUKS is open")
+				return CmdResult{}, nil
+			}
+			return CmdResult{}, nil
+		}}
+		mgr := newIdleMgr(25*time.Millisecond, sys, runner)
+		defer mgr.Close()
+
+		if _, err := mgr.Unmount(context.Background()); err != nil {
+			t.Fatalf("Unmount: %v", err)
+		}
+		mu.Lock()
+		luksOpen = true
+		mu.Unlock()
+		time.Sleep(80 * time.Millisecond)
+		if runner.countCmd("smartctl") != 0 {
+			t.Fatalf("expected 0 smartctl calls while LUKS open, got %d", runner.countCmd("smartctl"))
+		}
+	})
+
+	t.Run("Close stops active timer cleanly under race", func(t *testing.T) {
+		sys := &fakeSysFS{diskExists: true, resolvedLink: "/dev/sdb1"}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			if cmd.name == "cryptsetup" {
+				return CmdResult{ExitCode: 4}, errors.New("inactive")
+			}
+			return CmdResult{}, nil
+		}}
+		mgr := newIdleMgr(20*time.Millisecond, sys, runner)
+		if _, err := mgr.Unmount(context.Background()); err != nil {
+			t.Fatalf("Unmount: %v", err)
+		}
+		mgr.Close()
+		mgr.Close() // idempotent
+	})
 }

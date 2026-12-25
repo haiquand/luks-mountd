@@ -258,6 +258,7 @@ func evaluateSmartExitCode(exitCode int, hasValidData bool) (warnings []string, 
 
 // SMART collects SMART health metrics for the configured disk without acquiring opMu.
 func (m *Manager) SMART(ctx context.Context) (SMARTReport, error) {
+	m.CancelIdleSpindown()
 	cfg, err := m.loader.LoadWithoutSecrets(ctx)
 	if err != nil {
 		return SMARTReport{}, err
@@ -317,6 +318,7 @@ func (m *Manager) SMART(ctx context.Context) (SMARTReport, error) {
 // It uses smartMu (never opMu) to prevent duplicate concurrent self-tests while
 // keeping mount/unmount operations unblocked.
 func (m *Manager) StartSMARTTest(ctx context.Context, req SMARTTestRequest) (SMARTTestResult, error) {
+	m.CancelIdleSpindown()
 	if req.Mode != "short" && req.Mode != "long" {
 		return SMARTTestResult{}, fmt.Errorf("%w: mode must be short or long", ErrInvalidRequest)
 	}
@@ -440,6 +442,58 @@ func (m *Manager) StartSMARTTest(ctx context.Context, req SMARTTestRequest) (SMA
 		m.log().Info("SMART self-test finished", "device", disk, "mode", req.Mode, "status", result.Status, "passed", false)
 		return result, ErrSelfTestFailed
 	}
+}
+
+// spindownDisk issues L1 standby (`smartctl [-d <type>] -s standby,now <disk>`)
+// with optional auto fallback to `-d sat`, then verifies STANDBY non-destructively
+// with `smartctl [-d <effectiveType>] -n standby -i <disk>`.
+func (m *Manager) spindownDisk(ctx context.Context, configuredType, disk string) (effectiveType string, standbyVerified bool, err error) {
+	allowFallback := configuredType == "" || configuredType == "auto"
+	effectiveType = configuredType
+	if allowFallback {
+		effectiveType = ""
+	}
+
+	standbyArgs := buildSmartctlArgs(effectiveType, []string{"-s", "standby,now"}, disk)
+	m.log().Info("issuing disk standby command", "device", disk, "device_type", effectiveType)
+	res, runErr := m.runner.Run(ctx, nil, "smartctl", standbyArgs...)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return effectiveType, false, ctxErr
+	}
+	if res.ExitCode < 0 {
+		return effectiveType, false, fmt.Errorf("smartctl standby exec failed: %w", runErr)
+	}
+
+	if allowFallback && (res.ExitCode&(smartBitCommandParse|smartBitDeviceOpen|smartBitSomeCmdFail)) != 0 {
+		effectiveType = "sat"
+		m.log().Info("smartctl standby falling back to -d sat", "device", disk, "device_type", effectiveType, "prev_exit_code", res.ExitCode)
+		satArgs := buildSmartctlArgs(effectiveType, []string{"-s", "standby,now"}, disk)
+		res, runErr = m.runner.Run(ctx, nil, "smartctl", satArgs...)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return effectiveType, false, ctxErr
+		}
+		if res.ExitCode < 0 {
+			return effectiveType, false, fmt.Errorf("smartctl -d sat standby exec failed: %w", runErr)
+		}
+	}
+
+	if runErr != nil || res.ExitCode != 0 {
+		return effectiveType, false, fmt.Errorf("smartctl standby failed for %s (exit %d)", disk, res.ExitCode)
+	}
+
+	// Non-blocking standby check: -n standby returns exit code 2 when drive is in STANDBY without waking it.
+	checkArgs := buildSmartctlArgs(effectiveType, []string{"-n", "standby", "-i"}, disk)
+	checkRes, _ := m.runner.Run(ctx, nil, "smartctl", checkArgs...)
+	if checkRes.ExitCode == 2 {
+		standbyVerified = true
+	}
+
+	m.log().Info("disk spindown completed",
+		"device", disk,
+		"device_type", effectiveType,
+		"standby_verified", standbyVerified,
+	)
+	return effectiveType, standbyVerified, nil
 }
 
 func populateSMARTReport(report *SMARTReport, out *smartctlOutput) {

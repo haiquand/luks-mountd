@@ -31,6 +31,13 @@ type UnmountResult struct {
 	Status string `json:"status"` // "unmounted" or "already_unmounted"
 }
 
+// EjectResult is returned by POST /eject.
+type EjectResult struct {
+	Status          string `json:"status"`           // "ejected"
+	Device          string `json:"device"`           // e.g. "/dev/sdb"
+	StandbyVerified bool   `json:"standby_verified"` // smartctl -n standby -i confirmed STANDBY
+}
+
 // SMARTLastTest summarizes the most recent SMART self-test log entry.
 type SMARTLastTest struct {
 	Type   string `json:"type"`

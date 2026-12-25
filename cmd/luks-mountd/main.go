@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -39,7 +40,7 @@ func main() {
 		return
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
 	mountTarget := envOrDefault("MOUNT_TARGET", defaultMountTarget)
@@ -51,14 +52,23 @@ func main() {
 	}
 	defer loader.Close()
 
+	idleDelay, disableIdle, err := parseIdleSpindownDelay(os.Getenv("IDLE_SPINDOWN_DELAY"))
+	if err != nil {
+		logger.Error("invalid IDLE_SPINDOWN_DELAY", "error", err)
+		os.Exit(1)
+	}
+
 	mgr, err := storage.NewManager(storage.ManagerConfig{
-		MountTarget: mountTarget,
-		Logger:      logger,
+		MountTarget:         mountTarget,
+		IdleSpindownDelay:   idleDelay,
+		DisableIdleSpindown: disableIdle,
+		Logger:              logger,
 	}, loader, storage.OSRunner{})
 	if err != nil {
 		logger.Error("failed to initialize storage manager", "error", err)
 		os.Exit(1)
 	}
+	defer mgr.Close()
 
 	runStartupChecks(logger, mountTarget)
 
@@ -138,4 +148,34 @@ func envOrDefault(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func parseIdleSpindownDelay(raw string) (delay time.Duration, disabled bool, err error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 10 * time.Minute, false, nil
+	}
+	if strings.EqualFold(v, "off") {
+		return 0, true, nil
+	}
+	if secs, parseErr := strconv.ParseInt(v, 10, 64); parseErr == nil {
+		if secs < 0 {
+			return 0, false, fmt.Errorf("duration must be non-negative")
+		}
+		if secs == 0 {
+			return 0, true, nil
+		}
+		return time.Duration(secs) * time.Second, false, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, false, err
+	}
+	if d < 0 {
+		return 0, false, fmt.Errorf("duration must be non-negative")
+	}
+	if d == 0 {
+		return 0, true, nil
+	}
+	return d, false, nil
 }

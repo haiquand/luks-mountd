@@ -1,6 +1,6 @@
 services:
   luks-mountd:
-    image: ghcr.io/<owner>/luks-mountd:latest
+    image: ghcr.io/haiquand/luks-mountd:latest
     container_name: luks-mountd
     restart: unless-stopped
     privileged: true
@@ -28,6 +28,8 @@ services:
           propagation: rshared
       # Device access for cryptsetup, blkid, and SMART checks.
       - /dev:/dev
+      # Required if using POST /eject (writes "1" to /sys/block/<disk>/device/delete).
+      - /sys:/sys
     healthcheck:
       test: ["/usr/local/bin/luks-mountd", "-healthcheck"]
       interval: 30s

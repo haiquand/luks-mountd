@@ -27,6 +27,7 @@ Instead of granting backup containers full `CAP_SYS_ADMIN` / `--privileged` acce
 | `MAPPER_NAME` | No | `luks-cold` | Device-mapper name under `/dev/mapper/` (`^[a-zA-Z0-9_-]{1,64}$`). |
 | `SMART_DEVICE_TYPE` | No | `""` | `smartctl -d` whitelist (`""`, `auto`, `sat`, `sntjmicron`, `sntrealtek`, `sntasmedia`, `usbjmicron`, `usbcypress`, `usbsunplus`). |
 | `SENTINEL_REL_PATH` | No | `""` | Relative sentinel file verified strictly under `MOUNT_TARGET`. |
+| `IDLE_SPINDOWN_DELAY` | No | `600` (`10m`) | Delay after `POST /unmount` before issuing L1 `smartctl -s standby,now` (seconds like `600`, or Go duration like `600s`/`10m`; `0` or `off` disables). |
 
 See [examples/.env.example](examples/.env.example) for a complete placeholder template.
 
@@ -40,7 +41,8 @@ All endpoints except `GET /healthz` require `Authorization: Bearer <HELPER_TOKEN
 | `GET` | `/status` | Yes | Returns `disk_present`, `luks_open`, `mounted`, `mount_mode`, and `mount_target`. |
 | `POST` | `/mount` | Yes | Optional JSON body `{"read_only":false}` (max 4096 bytes). Unlocks (if closed), mounts, verifies `mountinfo` and optional sentinel. |
 | `POST` | `/remount-ro` | Yes | Runs `sync -f`, unmounts cleanly, remounts read-only, and verifies `ro` via `mountinfo`. |
-| `POST` | `/unmount` | Yes | Idempotently syncs, unmounts (only if top mount matches this mapper), and closes LUKS. |
+| `POST` | `/unmount` | Yes | Idempotently syncs, unmounts (only if top mount matches this mapper), closes LUKS, and schedules idle L1 spindown (`IDLE_SPINDOWN_DELAY`). |
+| `POST` | `/eject` | Yes | Safely syncs/unmounts/closes LUKS (if active), verifies unmounted/closed, spins down the disk (`smartctl -s standby,now` + non-waking `-n standby -i` check), and writes `1` to `/sys/block/<disk>/device/delete` (requires `/sys:/sys` mount in Docker). |
 | `GET` | `/smart` | Yes | Runs `smartctl` health inspection. Supports `?fail_on_unhealthy=true` (`422` with full report JSON). |
 | `POST` | `/smart/test` | Yes | Starts `short`/`long` self-test (`{"mode":"short","wait":false}`). Returns `202` async, `200` sync pass, or `422` sync failure. |
 

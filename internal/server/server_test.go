@@ -37,6 +37,7 @@ type fakeStorage struct {
 	mountFn     func(ctx context.Context, opts storage.MountOptions) (storage.MountResult, error)
 	remountROFn func(ctx context.Context) (storage.RemountResult, error)
 	unmountFn   func(ctx context.Context) (storage.UnmountResult, error)
+	ejectFn     func(ctx context.Context) (storage.EjectResult, error)
 }
 
 func (f fakeStorage) Status(ctx context.Context) (storage.StatusResult, error) {
@@ -53,6 +54,10 @@ func (f fakeStorage) RemountRO(ctx context.Context) (storage.RemountResult, erro
 
 func (f fakeStorage) Unmount(ctx context.Context) (storage.UnmountResult, error) {
 	return f.unmountFn(ctx)
+}
+
+func (f fakeStorage) Eject(ctx context.Context) (storage.EjectResult, error) {
+	return f.ejectFn(ctx)
 }
 
 func newTestServer(v TokenVerifier, svc StorageService, smart SMARTService) *Server {
@@ -455,4 +460,54 @@ func TestHTTPAuditLoggingAndRedaction(t *testing.T) {
 			t.Fatalf("line %d missing duration_ms: %+v", i, entry)
 		}
 	}
+}
+
+func TestEjectEndpoint(t *testing.T) {
+	t.Parallel()
+
+	auth := "Bearer " + validTestToken
+
+	t.Run("200 ok", func(t *testing.T) {
+		srv := newTestServer(fakeVerifier{token: []byte(validTestToken)}, fakeStorage{
+			ejectFn: func(ctx context.Context) (storage.EjectResult, error) {
+				return storage.EjectResult{Status: "ejected", Device: "/dev/sdb", StandbyVerified: true}, nil
+			},
+		}, nil)
+		rec := doReq(t, srv.Handler(), http.MethodPost, "/eject", auth, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /eject = %d, want 200 (%s)", rec.Code, rec.Body.String())
+		}
+		var res storage.EjectResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatalf("decode EjectResult: %v", err)
+		}
+		if res.Status != "ejected" || res.Device != "/dev/sdb" || !res.StandbyVerified {
+			t.Fatalf("unexpected EjectResult: %+v", res)
+		}
+	})
+
+	t.Run("401 unauthorized", func(t *testing.T) {
+		srv := newTestServer(fakeVerifier{token: []byte(validTestToken)}, fakeStorage{}, nil)
+		rec := doReq(t, srv.Handler(), http.MethodPost, "/eject", "", nil)
+		assertJSONError(t, rec, http.StatusUnauthorized, "unauthorized")
+	})
+
+	t.Run("409 conflict mappings", func(t *testing.T) {
+		for _, tc := range []struct {
+			err  error
+			code string
+		}{
+			{storage.ErrTargetBusy, "target_busy"},
+			{storage.ErrTargetDiskNotPresent, "target_disk_not_present"},
+			{storage.ErrOperationInProgress, "operation_in_progress"},
+		} {
+			srv := newTestServer(fakeVerifier{token: []byte(validTestToken)}, fakeStorage{
+				ejectFn: func(ctx context.Context) (storage.EjectResult, error) {
+					return storage.EjectResult{}, tc.err
+				},
+			}, nil)
+			rec := doReq(t, srv.Handler(), http.MethodPost, "/eject", auth, nil)
+			assertJSONError(t, rec, http.StatusConflict, tc.code)
+		}
+	})
 }
