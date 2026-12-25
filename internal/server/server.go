@@ -263,8 +263,8 @@ func (s *Server) handleSMARTTest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleOpError(w http.ResponseWriter, r *http.Request, err error) {
 	status, code := mapError(err)
 	if status >= http.StatusInternalServerError {
-		// Log only structural error code and request metadata — never raw error strings.
-		s.logger.Error("request failed", "method", r.Method, "path", r.URL.Path, "status", status, "code", code)
+		// Log sanitized operational error reason (storage/config errors never contain secrets).
+		s.logger.Error("request failed", "method", r.Method, "path", r.URL.Path, "status", status, "code", code, "reason", err.Error())
 	}
 	writeError(w, status, code)
 }

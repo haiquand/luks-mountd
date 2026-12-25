@@ -821,3 +821,84 @@ func TestManagerOpMuTryLockBusy(t *testing.T) {
 		t.Fatalf("Unmount while locked: expected ErrOperationInProgress, got %v", err)
 	}
 }
+
+func TestManagerFUSEBLKNTFSFlow(t *testing.T) {
+	t.Parallel()
+
+	fuseEntry := func(mode, source string) MountInfoEntry {
+		return MountInfoEntry{
+			MountID:        200,
+			Major:          0,
+			Minor:          52, // anonymous FUSE device number (does not match dm 252:5)
+			Root:           "/",
+			MountPoint:     testMountTarget,
+			MountOptions:   []string{mode, "noatime"},
+			OptionalFields: []string{"shared:1"},
+			FSType:         "fuseblk",
+			Source:         source,
+			SuperOptions:   []string{mode},
+		}
+	}
+
+	sys := &fakeSysFS{
+		diskExists:   true,
+		mapperMajor:  252,
+		mapperMinor:  5,
+		resolvedLink: "/dev/mapper/" + testMapperName,
+		mounts:       []MountInfoEntry{bindBaseEntry()},
+	}
+	luksOpen := false
+	runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+		switch cmd.name {
+		case "blkid":
+			return CmdResult{Stdout: []byte("crypto_LUKS\n")}, nil
+		case "cryptsetup":
+			switch cmd.args[0] {
+			case "status":
+				if luksOpen {
+					return CmdResult{ExitCode: 0}, nil
+				}
+				return CmdResult{ExitCode: 4}, errors.New("inactive")
+			case "open":
+				luksOpen = true
+				return CmdResult{}, nil
+			case "close":
+				luksOpen = false
+				return CmdResult{}, nil
+			}
+		case "mount":
+			mode := "rw"
+			if strings.Contains(cmd.args[1], "ro") {
+				mode = "ro"
+			}
+			sys.mounts = []MountInfoEntry{bindBaseEntry(), fuseEntry(mode, "/dev/mapper/"+testMapperName)}
+			return CmdResult{}, nil
+		case "sync":
+			return CmdResult{}, nil
+		case "umount":
+			sys.mounts = []MountInfoEntry{bindBaseEntry()}
+			return CmdResult{}, nil
+		}
+		return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+	}}
+
+	mgr, _ := newTestManager(t, "", sys, runner)
+	if res, err := mgr.Mount(context.Background(), MountOptions{}); err != nil || res.Status != "mounted" || res.Mode != "rw" {
+		t.Fatalf("Mount fuseblk = (%+v, %v), want mounted rw", res, err)
+	}
+	if st, err := mgr.Status(context.Background()); err != nil || !st.Mounted || st.MountMode != "rw" {
+		t.Fatalf("Status fuseblk = (%+v, %v), want mounted rw", st, err)
+	}
+	if res, err := mgr.RemountRO(context.Background()); err != nil || res.Mode != "ro" {
+		t.Fatalf("RemountRO fuseblk = (%+v, %v), want ro", res, err)
+	}
+	if res, err := mgr.Unmount(context.Background()); err != nil || res.Status != "unmounted" {
+		t.Fatalf("Unmount fuseblk = (%+v, %v), want unmounted", res, err)
+	}
+
+	// Unrelated fuseblk source must still be rejected as occupied.
+	sys.mounts = []MountInfoEntry{bindBaseEntry(), fuseEntry("rw", "/dev/sdc1")}
+	if _, err := mgr.Mount(context.Background(), MountOptions{}); !errors.Is(err, ErrMountTargetOccupied) {
+		t.Fatalf("expected ErrMountTargetOccupied for unrelated fuseblk, got %v", err)
+	}
+}

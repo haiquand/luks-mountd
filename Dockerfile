@@ -30,6 +30,7 @@ RUN apt-get update \
       smartmontools \
       util-linux \
       e2fsprogs \
+      ntfs-3g \
       curl \
       jq \
       procps \

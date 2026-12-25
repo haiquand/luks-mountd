@@ -111,7 +111,29 @@ const (
 	mountStateOther
 )
 
-func inspectMountAtTarget(entries []MountInfoEntry, target string, mapperOpen bool, mapperMajor, mapperMinor uint32) (mountState, MountInfoEntry) {
+type mapperIdentity struct {
+	open     bool
+	major    uint32
+	minor    uint32
+	path     string
+	realPath string
+}
+
+func matchesMapperSource(source, mapperPath, mapperRealPath string) bool {
+	if source == "" {
+		return false
+	}
+	cleanSrc := filepath.Clean(source)
+	if mapperPath != "" && cleanSrc == filepath.Clean(mapperPath) {
+		return true
+	}
+	if mapperRealPath != "" && cleanSrc == filepath.Clean(mapperRealPath) {
+		return true
+	}
+	return false
+}
+
+func inspectMountAtTarget(entries []MountInfoEntry, target string, id mapperIdentity) (mountState, MountInfoEntry) {
 	cleanTarget := filepath.Clean(target)
 	count := 0
 	var top MountInfoEntry
@@ -124,7 +146,12 @@ func inspectMountAtTarget(entries []MountInfoEntry, target string, mapperOpen bo
 	if count == 0 {
 		return mountStateEmpty, MountInfoEntry{}
 	}
-	if mapperOpen && top.Major == mapperMajor && top.Minor == mapperMinor {
+	if id.open && top.Major == id.major && top.Minor == id.minor {
+		return mountStateOurs, top
+	}
+	// FUSE-backed block filesystems (e.g. ntfs-3g / fuseblk) report an anonymous
+	// major:minor (0:XX) in mountinfo instead of the underlying dm device numbers.
+	if id.open && top.FSType == "fuseblk" && matchesMapperSource(top.Source, id.path, id.realPath) {
 		return mountStateOurs, top
 	}
 	// A single bind mount entry with Root != "/" (e.g. Docker :rshared) is the
@@ -135,19 +162,26 @@ func inspectMountAtTarget(entries []MountInfoEntry, target string, mapperOpen bo
 	return mountStateOther, top
 }
 
-func (m *Manager) mapperState(ctx context.Context, mapperPath, mapperName string) (open bool, major uint32, minor uint32, err error) {
-	open, err = isLUKSOpen(ctx, m.runner, mapperName)
+func (m *Manager) mapperState(ctx context.Context, mapperPath, mapperName string) (mapperIdentity, error) {
+	id := mapperIdentity{path: mapperPath}
+	open, err := isLUKSOpen(ctx, m.runner, mapperName)
 	if err != nil || !open {
-		return false, 0, 0, err
+		return id, err
 	}
-	major, minor, err = m.sys.BlockDeviceNumbers(mapperPath)
+	major, minor, err := m.sys.BlockDeviceNumbers(mapperPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false, 0, 0, nil
+			return id, nil
 		}
-		return false, 0, 0, err
+		return id, err
 	}
-	return true, major, minor, nil
+	id.open = true
+	id.major = major
+	id.minor = minor
+	if realPath, err := m.sys.EvalSymlinks(mapperPath); err == nil {
+		id.realPath = realPath
+	}
+	return id, nil
 }
 
 // Status returns the current read-only state of the target disk, LUKS mapping,
@@ -171,18 +205,18 @@ func (m *Manager) Status(ctx context.Context) (StatusResult, error) {
 		return res, err
 	}
 
-	luksOpen, mapperMajor, mapperMinor, err := m.mapperState(ctx, mapperPath, cfg.MapperName)
+	id, err := m.mapperState(ctx, mapperPath, cfg.MapperName)
 	if err != nil {
 		return res, err
 	}
-	res.LUKSOpen = luksOpen
+	res.LUKSOpen = id.open
 
 	entries, err := m.sys.ReadMountInfo()
 	if err != nil {
 		return res, err
 	}
 
-	state, top := inspectMountAtTarget(entries, m.mountTarget, luksOpen, mapperMajor, mapperMinor)
+	state, top := inspectMountAtTarget(entries, m.mountTarget, id)
 	if state == mountStateOurs {
 		res.Mounted = true
 		res.MountMode = top.Mode()
@@ -216,7 +250,7 @@ func (m *Manager) Mount(ctx context.Context, opts MountOptions) (MountResult, er
 		return MountResult{}, err
 	}
 
-	luksOpen, mapperMajor, mapperMinor, err := m.mapperState(ctx, mapperPath, cfg.MapperName)
+	id, err := m.mapperState(ctx, mapperPath, cfg.MapperName)
 	if err != nil {
 		return MountResult{}, err
 	}
@@ -231,7 +265,7 @@ func (m *Manager) Mount(ctx context.Context, opts MountOptions) (MountResult, er
 		wantMode = "ro"
 	}
 
-	state, top := inspectMountAtTarget(entries, m.mountTarget, luksOpen, mapperMajor, mapperMinor)
+	state, top := inspectMountAtTarget(entries, m.mountTarget, id)
 	switch state {
 	case mountStateOurs:
 		curMode := top.Mode()
@@ -252,16 +286,22 @@ func (m *Manager) Mount(ctx context.Context, opts MountOptions) (MountResult, er
 		}
 	}
 
-	if !luksOpen {
+	if !id.open {
 		if err := openLUKS(ctx, m.runner, devicePath, cfg.MapperName, cfg.LUKSPassphrase); err != nil {
 			return MountResult{}, err
 		}
 		openedHere = true
 
-		mapperMajor, mapperMinor, err = m.sys.BlockDeviceNumbers(mapperPath)
+		major, minor, err := m.sys.BlockDeviceNumbers(mapperPath)
 		if err != nil {
 			closeIfOpened()
 			return MountResult{}, err
+		}
+		id.open = true
+		id.major = major
+		id.minor = minor
+		if realPath, err := m.sys.EvalSymlinks(mapperPath); err == nil {
+			id.realPath = realPath
 		}
 	}
 
@@ -277,7 +317,7 @@ func (m *Manager) Mount(ctx context.Context, opts MountOptions) (MountResult, er
 		return MountResult{}, err
 	}
 
-	vState, vTop := inspectMountAtTarget(verifyEntries, m.mountTarget, true, mapperMajor, mapperMinor)
+	vState, vTop := inspectMountAtTarget(verifyEntries, m.mountTarget, id)
 	if vState != mountStateOurs {
 		closeIfOpened()
 		return MountResult{}, fmt.Errorf("mount verification failed for %s", m.mountTarget)
@@ -320,11 +360,11 @@ func (m *Manager) RemountRO(ctx context.Context) (RemountResult, error) {
 	}
 
 	mapperPath := filepath.Join(mapperDir, cfg.MapperName)
-	luksOpen, mapperMajor, mapperMinor, err := m.mapperState(ctx, mapperPath, cfg.MapperName)
+	id, err := m.mapperState(ctx, mapperPath, cfg.MapperName)
 	if err != nil {
 		return RemountResult{}, err
 	}
-	if !luksOpen {
+	if !id.open {
 		return RemountResult{}, ErrNotMounted
 	}
 
@@ -332,7 +372,7 @@ func (m *Manager) RemountRO(ctx context.Context) (RemountResult, error) {
 	if err != nil {
 		return RemountResult{}, err
 	}
-	state, _ := inspectMountAtTarget(entries, m.mountTarget, true, mapperMajor, mapperMinor)
+	state, _ := inspectMountAtTarget(entries, m.mountTarget, id)
 	if state != mountStateOurs {
 		return RemountResult{}, ErrNotMounted
 	}
@@ -351,7 +391,7 @@ func (m *Manager) RemountRO(ctx context.Context) (RemountResult, error) {
 	if err != nil {
 		return RemountResult{}, err
 	}
-	vState, vTop := inspectMountAtTarget(verifyEntries, m.mountTarget, true, mapperMajor, mapperMinor)
+	vState, vTop := inspectMountAtTarget(verifyEntries, m.mountTarget, id)
 	if vState != mountStateOurs {
 		return RemountResult{}, fmt.Errorf("remount-ro verification failed for %s", m.mountTarget)
 	}
@@ -376,7 +416,7 @@ func (m *Manager) Unmount(ctx context.Context) (UnmountResult, error) {
 	}
 
 	mapperPath := filepath.Join(mapperDir, cfg.MapperName)
-	luksOpen, mapperMajor, mapperMinor, err := m.mapperState(ctx, mapperPath, cfg.MapperName)
+	id, err := m.mapperState(ctx, mapperPath, cfg.MapperName)
 	if err != nil {
 		return UnmountResult{}, err
 	}
@@ -385,9 +425,9 @@ func (m *Manager) Unmount(ctx context.Context) (UnmountResult, error) {
 	if err != nil {
 		return UnmountResult{}, err
 	}
-	state, _ := inspectMountAtTarget(entries, m.mountTarget, luksOpen, mapperMajor, mapperMinor)
+	state, _ := inspectMountAtTarget(entries, m.mountTarget, id)
 
-	if state != mountStateOurs && !luksOpen {
+	if state != mountStateOurs && !id.open {
 		return UnmountResult{Status: "already_unmounted"}, nil
 	}
 
@@ -400,7 +440,7 @@ func (m *Manager) Unmount(ctx context.Context) (UnmountResult, error) {
 		}
 	}
 
-	if luksOpen {
+	if id.open {
 		if err := closeLUKSWithRetry(ctx, m.runner, cfg.MapperName, m.retryCount, m.retryInterval); err != nil {
 			return UnmountResult{}, err
 		}
