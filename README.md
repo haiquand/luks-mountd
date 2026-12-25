@@ -106,7 +106,7 @@ make vet
 make build
 
 # Build the container image
-make docker-build IMAGE_NAME=ghcr.io/<owner>/luks-mountd:latest
+make docker-build IMAGE_NAME=ghcr.io/haiquand/luks-mountd:latest
 ```
 
 ## License

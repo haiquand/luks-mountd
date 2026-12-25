@@ -1,5 +1,5 @@
 BINARY_NAME := luks-mountd
-IMAGE_NAME  ?= ghcr.io/<owner>/luks-mountd:latest
+IMAGE_NAME  ?= ghcr.io/haiquand/luks-mountd:latest
 BUILD_DIR   := bin
 
 .PHONY: build test vet clean docker-build
