@@ -21,20 +21,30 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM debian:trixie-slim
 
-# Keep Debian glibc and install full operational/debug utilities so operators
-# can exec into the container to inspect blkid, cryptsetup, mount, smartctl, and HTTP endpoints.
+# Keep Debian glibc for future host HAL .so compatibility while installing only
+# runtime essentials (cryptsetup-bin, smartmontools, util-linux, ntfs-3g).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-      ca-certificates \
-      cryptsetup \
+      -o Dpkg::Options::=--path-exclude=/usr/share/doc/* \
+      -o Dpkg::Options::=--path-exclude=/usr/share/man/* \
+      -o Dpkg::Options::=--path-exclude=/usr/share/info/* \
+      -o Dpkg::Options::=--path-exclude=/usr/share/locale/* \
+      cryptsetup-bin \
+      ntfs-3g \
       smartmontools \
       util-linux \
-      e2fsprogs \
-      ntfs-3g \
-      curl \
-      jq \
-      procps \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf \
+      /usr/sbin/smartd \
+      /etc/smartd.conf \
+      /etc/smartmontools \
+      /usr/share/doc/* \
+      /usr/share/man/* \
+      /usr/share/info/* \
+      /usr/share/locale/* \
+      /var/lib/apt/lists/* \
+      /var/cache/apt/archives/* \
+      /var/log/* \
+      /tmp/*
 
 COPY --from=builder /out/luks-mountd /usr/local/bin/luks-mountd
 
