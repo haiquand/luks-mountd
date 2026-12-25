@@ -196,6 +196,7 @@ func (m *Manager) runSmartctlWithFallback(ctx context.Context, configuredType st
 		effectiveType = ""
 	}
 
+	m.log().Info("running smartctl", "device", disk, "device_type", effectiveType)
 	args := buildSmartctlArgs(effectiveType, baseArgs, disk)
 	res, err := m.runner.Run(ctx, nil, "smartctl", args...)
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -208,6 +209,7 @@ func (m *Manager) runSmartctlWithFallback(ctx context.Context, configuredType st
 	parsed, ok := parseSmartctlJSON(res.Stdout)
 	if allowFallback && (res.ExitCode&(smartBitDeviceOpen|smartBitSomeCmdFail)) != 0 && (!ok || !diskCheck(parsed)) {
 		effectiveType = "sat"
+		m.log().Info("smartctl falling back to -d sat", "device", disk, "device_type", effectiveType, "prev_exit_code", res.ExitCode)
 		satArgs := buildSmartctlArgs(effectiveType, baseArgs, disk)
 		satRes, satErr := m.runner.Run(ctx, nil, "smartctl", satArgs...)
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -265,6 +267,7 @@ func (m *Manager) SMART(ctx context.Context) (SMARTReport, error) {
 	if err != nil {
 		return SMARTReport{}, err
 	}
+	m.log().Info("resolved parent disk for SMART", "device", disk)
 
 	baseArgs := []string{"-H", "-A", "-c", "-l", "selftest", "-j"}
 	res, out, jsonOK, _, err := m.runSmartctlWithFallback(ctx, cfg.SmartDeviceType, baseArgs, disk, (*smartctlOutput).hasValidSMARTData)
@@ -294,6 +297,18 @@ func (m *Manager) SMART(ctx context.Context) (SMARTReport, error) {
 		(res.ExitCode&(smartBitDiskFailing|smartBitPrefail)) == 0 &&
 		report.PendingSectors == 0 &&
 		report.UncorrectableErrors == 0
+
+	m.log().Info("SMART health summary",
+		"device", report.Device,
+		"passed", report.Passed,
+		"temperature_c", report.TemperatureC,
+		"power_on_hours", report.PowerOnHours,
+		"reallocated_sectors", report.ReallocatedSectors,
+		"pending_sectors", report.PendingSectors,
+		"uncorrectable_errors", report.UncorrectableErrors,
+		"exit_code", report.ExitCode,
+		"warnings", report.Warnings,
+	)
 
 	return report, nil
 }
@@ -342,6 +357,7 @@ func (m *Manager) StartSMARTTest(ctx context.Context, req SMARTTestRequest) (SMA
 	}
 	estimated := extractEstimatedMinutes(checkOut, req.Mode)
 
+	m.log().Info("starting SMART self-test", "device", disk, "mode", req.Mode, "wait", req.Wait, "device_type", effectiveType)
 	startArgs := []string{"-t", req.Mode, "-j"}
 	var startRes CmdResult
 	var startOut *smartctlOutput
@@ -360,6 +376,7 @@ func (m *Manager) StartSMARTTest(ctx context.Context, req SMARTTestRequest) (SMA
 	if est := extractEstimatedMinutes(startOut, req.Mode); est > 0 {
 		estimated = est
 	}
+	m.log().Info("SMART self-test started", "device", disk, "mode", req.Mode, "estimated_minutes", estimated, "device_type", effectiveType)
 
 	if !req.Wait {
 		return SMARTTestResult{
@@ -378,12 +395,14 @@ func (m *Manager) StartSMARTTest(ctx context.Context, req SMARTTestRequest) (SMA
 	for {
 		if err := sleepWithContext(ctx, pollInterval); err != nil {
 			// Stop polling cleanly without aborting the drive's internal self-test.
+			m.log().Warn("SMART self-test polling cancelled; drive test left running", "device", disk, "mode", req.Mode)
 			return SMARTTestResult{}, err
 		}
 
 		pollArgs := buildSmartctlArgs(effectiveType, checkArgs, disk)
 		pollRes, pollErr := m.runner.Run(ctx, nil, "smartctl", pollArgs...)
 		if ctxErr := ctx.Err(); ctxErr != nil {
+			m.log().Warn("SMART self-test polling cancelled; drive test left running", "device", disk, "mode", req.Mode)
 			return SMARTTestResult{}, ctxErr
 		}
 		if pollRes.ExitCode < 0 {
@@ -394,8 +413,9 @@ func (m *Manager) StartSMARTTest(ctx context.Context, req SMARTTestRequest) (SMA
 			return SMARTTestResult{}, hardErr
 		}
 
-		running, _ := extractSelfTestStatus(pollOut)
+		running, remaining := extractSelfTestStatus(pollOut)
 		if running {
+			m.log().Info("SMART self-test in progress", "device", disk, "mode", req.Mode, "remaining_percent", remaining)
 			continue
 		}
 
@@ -408,6 +428,7 @@ func (m *Manager) StartSMARTTest(ctx context.Context, req SMARTTestRequest) (SMA
 		}
 		if last != nil && last.Passed {
 			result.Status = "completed"
+			m.log().Info("SMART self-test finished", "device", disk, "mode", req.Mode, "status", result.Status, "passed", true)
 			return result, nil
 		}
 		result.Status = "failed"
@@ -416,6 +437,7 @@ func (m *Manager) StartSMARTTest(ctx context.Context, req SMARTTestRequest) (SMA
 		} else {
 			result.Error = "self-test did not report passing status"
 		}
+		m.log().Info("SMART self-test finished", "device", disk, "mode", req.Mode, "status", result.Status, "passed", false)
 		return result, ErrSelfTestFailed
 	}
 }

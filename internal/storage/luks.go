@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -111,6 +112,7 @@ func (m *Manager) resolveLUKSDevice(ctx context.Context, uuid string) (string, e
 		return "", err
 	}
 	if exists {
+		m.log().Info("resolved LUKS device", "device", linkPath, "source", "by-uuid")
 		return linkPath, nil
 	}
 
@@ -143,6 +145,7 @@ func (m *Manager) resolveLUKSDevice(ctx context.Context, uuid string) (string, e
 	if !isSafeDevPath(devPath) {
 		return "", fmt.Errorf("unsafe block device path %q from blkid", devPath)
 	}
+	m.log().Info("resolved LUKS device", "device", devPath, "source", "blkid")
 	return devPath, nil
 }
 
@@ -182,9 +185,12 @@ func openLUKS(ctx context.Context, runner Runner, devicePath, mapperName string,
 	return nil
 }
 
-func closeLUKSWithRetry(ctx context.Context, runner Runner, mapperName string, retries int, interval time.Duration) error {
+func closeLUKSWithRetry(ctx context.Context, runner Runner, logger *slog.Logger, mapperName string, retries int, interval time.Duration) error {
 	if retries <= 0 {
 		retries = defaultRetryCount
+	}
+	if logger == nil {
+		logger = slog.Default()
 	}
 	var lastExit int
 	for attempt := range retries {
@@ -197,9 +203,22 @@ func closeLUKSWithRetry(ctx context.Context, runner Runner, mapperName string, r
 		}
 		lastExit = res.ExitCode
 		if attempt < retries-1 {
+			logger.Warn("cryptsetup close failed; retrying",
+				"mapper", mapperName,
+				"attempt", attempt+1,
+				"max_attempts", retries,
+				"exit_code", res.ExitCode,
+			)
 			if err := sleepWithContext(ctx, interval); err != nil {
 				return err
 			}
+		} else {
+			logger.Warn("cryptsetup close failed; retries exhausted",
+				"mapper", mapperName,
+				"attempt", attempt+1,
+				"max_attempts", retries,
+				"exit_code", res.ExitCode,
+			)
 		}
 	}
 	return fmt.Errorf("%w: cryptsetup close %s failed after %d attempts (exit %d)", ErrTargetBusy, mapperName, retries, lastExit)

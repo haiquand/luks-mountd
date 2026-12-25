@@ -401,3 +401,58 @@ func TestSMARTEndpoints(t *testing.T) {
 		}
 	})
 }
+
+func TestHTTPAuditLoggingAndRedaction(t *testing.T) {
+	t.Parallel()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	svc := fakeStorage{
+		statusFn: func(ctx context.Context) (storage.StatusResult, error) {
+			return storage.StatusResult{DiskPresent: true}, nil
+		},
+		mountFn: func(ctx context.Context, opts storage.MountOptions) (storage.MountResult, error) {
+			return storage.MountResult{Status: "mounted", Mode: "ro"}, nil
+		},
+	}
+	srv := New(fakeVerifier{token: []byte(validTestToken)}, svc, nil, logger)
+
+	const wrongToken = "secret-wrong-token-xyz"
+	_ = doReq(t, srv.Handler(), http.MethodGet, "/healthz", "", nil)
+	_ = doReq(t, srv.Handler(), http.MethodGet, "/status", "Bearer "+validTestToken, nil)
+	_ = doReq(t, srv.Handler(), http.MethodPost, "/mount", "Bearer "+validTestToken, strings.NewReader(`{"read_only":true}`))
+	_ = doReq(t, srv.Handler(), http.MethodGet, "/status", "Bearer "+wrongToken, nil)
+
+	raw := logBuf.String()
+	for _, forbidden := range []string{validTestToken, wrongToken, "Authorization", "Bearer", "read_only", "/healthz"} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("audit log unexpectedly contained %q:\n%s", forbidden, raw)
+		}
+	}
+
+	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 audit log lines (excluding /healthz), got %d:\n%s", len(lines), raw)
+	}
+	want := []struct {
+		method string
+		path   string
+		status float64
+	}{
+		{http.MethodGet, "/status", http.StatusOK},
+		{http.MethodPost, "/mount", http.StatusOK},
+		{http.MethodGet, "/status", http.StatusUnauthorized},
+	}
+	for i, line := range lines {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("line %d invalid JSON: %v", i, err)
+		}
+		if entry["method"] != want[i].method || entry["path"] != want[i].path || entry["status"] != want[i].status {
+			t.Fatalf("line %d = %+v, want %+v", i, entry, want[i])
+		}
+		if _, ok := entry["duration_ms"]; !ok {
+			t.Fatalf("line %d missing duration_ms: %+v", i, entry)
+		}
+	}
+}

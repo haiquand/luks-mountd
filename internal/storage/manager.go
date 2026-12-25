@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,6 +35,7 @@ type ManagerConfig struct {
 	RetryInterval          time.Duration
 	SMARTShortPollInterval time.Duration
 	SMARTLongPollInterval  time.Duration
+	Logger                 *slog.Logger
 }
 
 // Manager coordinates LUKS unlock/lock, mount/remount/unmount, and SMART
@@ -43,6 +45,7 @@ type Manager struct {
 	loader                 ConfigLoader
 	runner                 Runner
 	sys                    sysFS
+	logger                 *slog.Logger
 	retryCount             int
 	retryInterval          time.Duration
 	smartShortPollInterval time.Duration
@@ -51,6 +54,13 @@ type Manager struct {
 	opMu            sync.Mutex
 	smartMu         sync.Mutex
 	smartTestActive bool
+}
+
+func (m *Manager) log() *slog.Logger {
+	if m != nil && m.logger != nil {
+		return m.logger
+	}
+	return slog.Default()
 }
 
 // NewManager validates cfg and returns a ready Manager.
@@ -90,11 +100,17 @@ func NewManager(cfg ManagerConfig, loader ConfigLoader, runner Runner) (*Manager
 		longPoll = defaultSMARTLongPollInterval
 	}
 
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	return &Manager{
 		mountTarget:            cleaned,
 		loader:                 loader,
 		runner:                 runner,
 		sys:                    osSysFS{mountInfoPath: defaultMountInfoPath},
+		logger:                 logger,
 		retryCount:             retryCount,
 		retryInterval:          retryInterval,
 		smartShortPollInterval: shortPoll,
@@ -265,11 +281,14 @@ func (m *Manager) Mount(ctx context.Context, opts MountOptions) (MountResult, er
 		wantMode = "ro"
 	}
 
+	m.log().Info("mount started", "mount_target", m.mountTarget, "mode", wantMode, "mapper", cfg.MapperName, "device", devicePath)
+
 	state, top := inspectMountAtTarget(entries, m.mountTarget, id)
 	switch state {
 	case mountStateOurs:
 		curMode := top.Mode()
 		if curMode == wantMode {
+			m.log().Info("already mounted", "mount_target", m.mountTarget, "mode", curMode, "mapper", cfg.MapperName)
 			return MountResult{Status: "already_mounted", Mode: curMode}, nil
 		}
 		return MountResult{}, fmt.Errorf("%w: currently %s, requested %s", ErrMountModeMismatch, curMode, wantMode)
@@ -282,11 +301,13 @@ func (m *Manager) Mount(ctx context.Context, opts MountOptions) (MountResult, er
 	defer cancelRollback()
 	closeIfOpened := func() {
 		if openedHere {
-			_ = closeLUKSWithRetry(rollbackCtx, m.runner, cfg.MapperName, m.retryCount, m.retryInterval)
+			m.log().Warn("rolling back: closing LUKS device", "mapper", cfg.MapperName, "mount_target", m.mountTarget)
+			_ = closeLUKSWithRetry(rollbackCtx, m.runner, m.log(), cfg.MapperName, m.retryCount, m.retryInterval)
 		}
 	}
 
 	if !id.open {
+		m.log().Info("opening LUKS device", "device", devicePath, "mapper", cfg.MapperName)
 		if err := openLUKS(ctx, m.runner, devicePath, cfg.MapperName, cfg.LUKSPassphrase); err != nil {
 			return MountResult{}, err
 		}
@@ -303,35 +324,56 @@ func (m *Manager) Mount(ctx context.Context, opts MountOptions) (MountResult, er
 		if realPath, err := m.sys.EvalSymlinks(mapperPath); err == nil {
 			id.realPath = realPath
 		}
+		m.log().Info("LUKS device opened", "device", devicePath, "mapper", cfg.MapperName, "major", id.major, "minor", id.minor)
 	}
 
+	m.log().Info("mounting mapper", "mapper", cfg.MapperName, "mount_target", m.mountTarget, "mode", wantMode)
 	if err := mountMapper(ctx, m.runner, mapperPath, m.mountTarget, opts.ReadOnly); err != nil {
+		m.log().Warn("mount failed; rolling back", "mapper", cfg.MapperName, "mount_target", m.mountTarget, "close_luks", openedHere)
 		closeIfOpened()
 		return MountResult{}, err
 	}
 
 	verifyEntries, err := m.sys.ReadMountInfo()
 	if err != nil {
-		_ = umountWithRetry(rollbackCtx, m.runner, m.mountTarget, m.retryCount, m.retryInterval)
+		m.log().Warn("post-mount mountinfo read failed; rolling back", "mapper", cfg.MapperName, "mount_target", m.mountTarget, "umount", true, "close_luks", openedHere)
+		_ = umountWithRetry(rollbackCtx, m.runner, m.log(), m.mountTarget, m.retryCount, m.retryInterval)
 		closeIfOpened()
 		return MountResult{}, err
 	}
 
 	vState, vTop := inspectMountAtTarget(verifyEntries, m.mountTarget, id)
 	if vState != mountStateOurs {
+		m.log().Warn("post-mount verification failed; rolling back", "mapper", cfg.MapperName, "mount_target", m.mountTarget, "close_luks", openedHere)
 		closeIfOpened()
 		return MountResult{}, fmt.Errorf("mount verification failed for %s", m.mountTarget)
 	}
 	if vTop.Mode() != wantMode {
-		_ = umountWithRetry(rollbackCtx, m.runner, m.mountTarget, m.retryCount, m.retryInterval)
+		m.log().Warn("post-mount mode mismatch; rolling back",
+			"mapper", cfg.MapperName,
+			"mount_target", m.mountTarget,
+			"expected_mode", wantMode,
+			"actual_mode", vTop.Mode(),
+			"umount", true,
+			"close_luks", openedHere,
+		)
+		_ = umountWithRetry(rollbackCtx, m.runner, m.log(), m.mountTarget, m.retryCount, m.retryInterval)
 		closeIfOpened()
 		return MountResult{}, fmt.Errorf("%w: expected %s, got %s", ErrMountModeMismatch, wantMode, vTop.Mode())
 	}
+	m.log().Info("mount verified", "mount_target", m.mountTarget, "mode", vTop.Mode(), "fstype", vTop.FSType, "mapper", cfg.MapperName)
 
 	if cfg.SentinelRelPath != "" {
 		ok, err := m.sys.CheckSentinel(m.mountTarget, cfg.SentinelRelPath)
 		if err != nil || !ok {
-			_ = umountWithRetry(rollbackCtx, m.runner, m.mountTarget, m.retryCount, m.retryInterval)
+			m.log().Warn("sentinel check failed; rolling back",
+				"mount_target", m.mountTarget,
+				"mapper", cfg.MapperName,
+				"sentinel_rel_path", cfg.SentinelRelPath,
+				"umount", true,
+				"close_luks", openedHere,
+			)
+			_ = umountWithRetry(rollbackCtx, m.runner, m.log(), m.mountTarget, m.retryCount, m.retryInterval)
 			closeIfOpened()
 			if err != nil {
 				if errors.Is(err, ErrSentinelMissing) {
@@ -341,6 +383,7 @@ func (m *Manager) Mount(ctx context.Context, opts MountOptions) (MountResult, er
 			}
 			return MountResult{}, fmt.Errorf("%w: %s", ErrSentinelMissing, cfg.SentinelRelPath)
 		}
+		m.log().Info("sentinel verified", "mount_target", m.mountTarget, "sentinel_rel_path", cfg.SentinelRelPath)
 	}
 
 	return MountResult{Status: "mounted", Mode: wantMode}, nil
@@ -377,12 +420,17 @@ func (m *Manager) RemountRO(ctx context.Context) (RemountResult, error) {
 		return RemountResult{}, ErrNotMounted
 	}
 
+	m.log().Info("remount-ro started", "mount_target", m.mountTarget, "mapper", cfg.MapperName)
+
+	m.log().Info("syncing filesystem", "mount_target", m.mountTarget)
 	if err := syncFilesystem(ctx, m.runner, m.mountTarget); err != nil {
 		return RemountResult{}, err
 	}
-	if err := umountWithRetry(ctx, m.runner, m.mountTarget, m.retryCount, m.retryInterval); err != nil {
+	m.log().Info("unmounting target", "mount_target", m.mountTarget, "mapper", cfg.MapperName)
+	if err := umountWithRetry(ctx, m.runner, m.log(), m.mountTarget, m.retryCount, m.retryInterval); err != nil {
 		return RemountResult{}, err
 	}
+	m.log().Info("mounting mapper read-only", "mapper", cfg.MapperName, "mount_target", m.mountTarget, "mode", "ro")
 	if err := mountMapper(ctx, m.runner, mapperPath, m.mountTarget, true); err != nil {
 		return RemountResult{}, err
 	}
@@ -399,6 +447,7 @@ func (m *Manager) RemountRO(ctx context.Context) (RemountResult, error) {
 		return RemountResult{}, fmt.Errorf("%w: expected ro after remount, got %s", ErrMountModeMismatch, vTop.Mode())
 	}
 
+	m.log().Info("remount-ro completed", "mount_target", m.mountTarget, "mode", "ro", "mapper", cfg.MapperName)
 	return RemountResult{Status: "remounted", Mode: "ro"}, nil
 }
 
@@ -428,23 +477,28 @@ func (m *Manager) Unmount(ctx context.Context) (UnmountResult, error) {
 	state, _ := inspectMountAtTarget(entries, m.mountTarget, id)
 
 	if state != mountStateOurs && !id.open {
+		m.log().Info("already unmounted", "mount_target", m.mountTarget, "mapper", cfg.MapperName)
 		return UnmountResult{Status: "already_unmounted"}, nil
 	}
 
 	if state == mountStateOurs {
+		m.log().Info("syncing filesystem", "mount_target", m.mountTarget)
 		if err := syncFilesystem(ctx, m.runner, m.mountTarget); err != nil {
 			return UnmountResult{}, err
 		}
-		if err := umountWithRetry(ctx, m.runner, m.mountTarget, m.retryCount, m.retryInterval); err != nil {
+		m.log().Info("unmounting target", "mount_target", m.mountTarget, "mapper", cfg.MapperName)
+		if err := umountWithRetry(ctx, m.runner, m.log(), m.mountTarget, m.retryCount, m.retryInterval); err != nil {
 			return UnmountResult{}, err
 		}
 	}
 
 	if id.open {
-		if err := closeLUKSWithRetry(ctx, m.runner, cfg.MapperName, m.retryCount, m.retryInterval); err != nil {
+		m.log().Info("closing LUKS device", "mapper", cfg.MapperName)
+		if err := closeLUKSWithRetry(ctx, m.runner, m.log(), cfg.MapperName, m.retryCount, m.retryInterval); err != nil {
 			return UnmountResult{}, err
 		}
 	}
 
+	m.log().Info("unmount completed", "mapper", cfg.MapperName, "mount_target", m.mountTarget)
 	return UnmountResult{Status: "unmounted"}, nil
 }

@@ -1,9 +1,12 @@
 package storage
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -901,4 +904,135 @@ func TestManagerFUSEBLKNTFSFlow(t *testing.T) {
 	if _, err := mgr.Mount(context.Background(), MountOptions{}); !errors.Is(err, ErrMountTargetOccupied) {
 		t.Fatalf("expected ErrMountTargetOccupied for unrelated fuseblk, got %v", err)
 	}
+}
+
+func TestManagerStructuredLoggingAndRedaction(t *testing.T) {
+	t.Parallel()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+	sys := &fakeSysFS{
+		diskExists:   false, // trigger blkid UUID fallback
+		resolvedLink: "/dev/sdb1",
+		mapperMajor:  253,
+		mapperMinor:  3,
+		mounts:       []MountInfoEntry{bindBaseEntry()},
+		sentinelOK:   true,
+	}
+	luksOpen := false
+	umountCalls := 0
+	runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+		switch cmd.name {
+		case "blkid":
+			if slices.Contains(cmd.args, "device") {
+				return CmdResult{Stdout: []byte("/dev/sdb1\n")}, nil
+			}
+			return CmdResult{Stdout: []byte("crypto_LUKS\n")}, nil
+		case "lsblk":
+			return CmdResult{Stdout: []byte("sdb\n")}, nil
+		case "cryptsetup":
+			switch cmd.args[0] {
+			case "status":
+				if luksOpen {
+					return CmdResult{ExitCode: 0}, nil
+				}
+				return CmdResult{ExitCode: 4}, errors.New("inactive")
+			case "open":
+				luksOpen = true
+				return CmdResult{}, nil
+			case "close":
+				luksOpen = false
+				return CmdResult{}, nil
+			}
+		case "mount":
+			mode := "rw"
+			if strings.Contains(cmd.args[1], "ro") {
+				mode = "ro"
+			}
+			sys.mounts = []MountInfoEntry{bindBaseEntry(), mapperMountEntry(mode)}
+			return CmdResult{}, nil
+		case "sync":
+			return CmdResult{}, nil
+		case "umount":
+			umountCalls++
+			if umountCalls == 1 {
+				return CmdResult{ExitCode: 32, Stderr: []byte("target busy")}, errors.New("busy")
+			}
+			sys.mounts = []MountInfoEntry{bindBaseEntry()}
+			return CmdResult{}, nil
+		case "smartctl":
+			if !slices.Contains(cmd.args, "-d") {
+				return CmdResult{Stdout: []byte(`{}`), ExitCode: smartBitSomeCmdFail}, errors.New("exit 4")
+			}
+			return CmdResult{Stdout: smartFullJSON(true, 0, 0, 0, 33, 456, true), ExitCode: 0}, nil
+		}
+		return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+	}}
+
+	loader := &fakeLoader{
+		cfg: func() *config.DriveConfig {
+			return &config.DriveConfig{
+				LUKSUUID:        testUUID,
+				MapperName:      testMapperName,
+				SmartDeviceType: "auto",
+				SentinelRelPath: ".sentinel",
+				LUKSPassphrase:  []byte(testPassphrase),
+				HelperToken:     []byte(testToken),
+			}
+		},
+	}
+	mgr, err := NewManager(ManagerConfig{
+		MountTarget:   testMountTarget,
+		RetryCount:    3,
+		RetryInterval: 0,
+		Logger:        logger,
+	}, loader, runner)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.sys = sys
+
+	if _, err := mgr.Mount(context.Background(), MountOptions{}); err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	if _, err := mgr.SMART(context.Background()); err != nil {
+		t.Fatalf("SMART: %v", err)
+	}
+	if _, err := mgr.Unmount(context.Background()); err != nil {
+		t.Fatalf("Unmount: %v", err)
+	}
+
+	raw := logBuf.String()
+	if strings.Contains(raw, testPassphrase) {
+		t.Fatalf("logs leaked passphrase: %s", raw)
+	}
+	if strings.Contains(raw, testToken) {
+		t.Fatalf("logs leaked helper token: %s", raw)
+	}
+
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("invalid JSON log line %q: %v", line, err)
+		}
+	}
+
+	for _, want := range []string{
+		`"msg":"resolved LUKS device"`,
+		`"source":"blkid"`,
+		`"msg":"mount started"`,
+		`"msg":"LUKS device opened"`,
+		`"msg":"mount verified"`,
+		`"msg":"sentinel verified"`,
+		`"msg":"smartctl falling back to -d sat"`,
+		`"msg":"SMART health summary"`,
+		`"msg":"umount failed; retrying"`,
+		`"msg":"unmount completed"`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("expected log substring %s not found in:\n%s", want, raw)
+		}
+	}
+	runner.assertSafeCommands(t)
 }

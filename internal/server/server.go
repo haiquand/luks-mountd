@@ -71,12 +71,53 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
-	s.mux.Handle("GET /status", s.requireAuth(http.HandlerFunc(s.handleStatus)))
-	s.mux.Handle("POST /mount", s.requireAuth(http.HandlerFunc(s.handleMount)))
-	s.mux.Handle("POST /remount-ro", s.requireAuth(http.HandlerFunc(s.handleRemountRO)))
-	s.mux.Handle("POST /unmount", s.requireAuth(http.HandlerFunc(s.handleUnmount)))
-	s.mux.Handle("GET /smart", s.requireAuth(http.HandlerFunc(s.handleSMART)))
-	s.mux.Handle("POST /smart/test", s.requireAuth(http.HandlerFunc(s.handleSMARTTest)))
+	s.mux.Handle("GET /status", s.withAudit(s.requireAuth(http.HandlerFunc(s.handleStatus))))
+	s.mux.Handle("POST /mount", s.withAudit(s.requireAuth(http.HandlerFunc(s.handleMount))))
+	s.mux.Handle("POST /remount-ro", s.withAudit(s.requireAuth(http.HandlerFunc(s.handleRemountRO))))
+	s.mux.Handle("POST /unmount", s.withAudit(s.requireAuth(http.HandlerFunc(s.handleUnmount))))
+	s.mux.Handle("GET /smart", s.withAudit(s.requireAuth(http.HandlerFunc(s.handleSMART))))
+	s.mux.Handle("POST /smart/test", s.withAudit(s.requireAuth(http.HandlerFunc(s.handleSMARTTest))))
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	wrote  bool
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if !r.wrote {
+		r.status = code
+		r.wrote = true
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	if !r.wrote {
+		r.status = http.StatusOK
+		r.wrote = true
+	}
+	return r.ResponseWriter.Write(p)
+}
+
+// Unwrap preserves access to http.ResponseController features (e.g. SetWriteDeadline).
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+func (s *Server) withAudit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		s.logger.Info("http request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
+	})
 }
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {

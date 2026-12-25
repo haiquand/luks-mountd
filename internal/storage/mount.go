@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"time"
 )
@@ -35,9 +36,12 @@ func mountMapper(ctx context.Context, runner Runner, mapperPath, mountTarget str
 }
 
 // umountWithRetry executes plain `umount <mountTarget>` without -l, --lazy, or -f.
-func umountWithRetry(ctx context.Context, runner Runner, mountTarget string, retries int, interval time.Duration) error {
+func umountWithRetry(ctx context.Context, runner Runner, logger *slog.Logger, mountTarget string, retries int, interval time.Duration) error {
 	if retries <= 0 {
 		retries = defaultRetryCount
+	}
+	if logger == nil {
+		logger = slog.Default()
 	}
 	var lastExit int
 	for attempt := range retries {
@@ -50,9 +54,22 @@ func umountWithRetry(ctx context.Context, runner Runner, mountTarget string, ret
 		}
 		lastExit = res.ExitCode
 		if attempt < retries-1 {
+			logger.Warn("umount failed; retrying",
+				"target", mountTarget,
+				"attempt", attempt+1,
+				"max_attempts", retries,
+				"exit_code", res.ExitCode,
+			)
 			if err := sleepWithContext(ctx, interval); err != nil {
 				return err
 			}
+		} else {
+			logger.Warn("umount failed; retries exhausted",
+				"target", mountTarget,
+				"attempt", attempt+1,
+				"max_attempts", retries,
+				"exit_code", res.ExitCode,
+			)
 		}
 	}
 	return fmt.Errorf("%w: umount %s failed after %d attempts (exit %d)", ErrTargetBusy, mountTarget, retries, lastExit)

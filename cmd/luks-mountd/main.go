@@ -53,6 +53,7 @@ func main() {
 
 	mgr, err := storage.NewManager(storage.ManagerConfig{
 		MountTarget: mountTarget,
+		Logger:      logger,
 	}, loader, storage.OSRunner{})
 	if err != nil {
 		logger.Error("failed to initialize storage manager", "error", err)
