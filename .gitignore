@@ -1,0 +1,24 @@
+# Binaries
+/luks-mountd
+/bin/
+*.exe
+*.test
+*.out
+
+# Coverage / profiling
+coverage.out
+*.prof
+
+# Local secrets & environment files (safety net)
+.env
+.env.*
+*.age
+age.key
+*.sops.yaml
+!examples/*.sops.example.yaml
+!examples/.sops.example.yaml
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store

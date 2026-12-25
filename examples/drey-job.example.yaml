@@ -1,0 +1,32 @@
+# Example backup orchestrator job invoking luks-mountd over HTTP.
+name: cold-backup
+schedule: "0 3 * * 0"
+
+env:
+  MOUNTD_URL: "http://127.0.0.1:9090"
+  # Inject token from your orchestrator's secret store at runtime.
+  MOUNTD_TOKEN: "${COLD_MOUNTD_TOKEN}"
+
+steps:
+  - name: mount-rw
+    run: |
+      curl -fsS -X POST "${MOUNTD_URL}/mount" \
+        -H "Authorization: Bearer ${MOUNTD_TOKEN}" \
+        -H "Content-Type: application/json" \
+        -d '{"read_only":false}'
+
+  - name: sync-data
+    run: |
+      rsync -aHAX --delete /srv/data/ /srv/cold-mount/backups/
+
+  - name: remount-ro-and-verify
+    run: |
+      curl -fsS -X POST "${MOUNTD_URL}/remount-ro" \
+        -H "Authorization: Bearer ${MOUNTD_TOKEN}"
+      # Insert your backup verification command here (e.g., restic check).
+
+  - name: unmount
+    always: true
+    run: |
+      curl -fsS -X POST "${MOUNTD_URL}/unmount" \
+        -H "Authorization: Bearer ${MOUNTD_TOKEN}"

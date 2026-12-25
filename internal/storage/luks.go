@@ -1,0 +1,160 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	defaultMountInfoPath = "/proc/self/mountinfo"
+	byUUIDDir            = "/dev/disk/by-uuid"
+	mapperDir            = "/dev/mapper"
+)
+
+// sysFS abstracts host filesystem and procfs probes so Manager operations can
+// be unit-tested without touching real block devices or /proc.
+type sysFS interface {
+	DeviceExists(path string) (bool, error)
+	EvalSymlinks(path string) (string, error)
+	BlockDeviceNumbers(path string) (major uint32, minor uint32, err error)
+	ReadMountInfo() ([]MountInfoEntry, error)
+	CheckSentinel(mountTarget, relPath string) (bool, error)
+}
+
+type osSysFS struct {
+	mountInfoPath string
+}
+
+func (s osSysFS) DeviceExists(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func (s osSysFS) EvalSymlinks(path string) (string, error) {
+	return filepath.EvalSymlinks(path)
+}
+
+func (s osSysFS) BlockDeviceNumbers(path string) (uint32, uint32, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, fmt.Errorf("unexpected stat type for %s", path)
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFBLK {
+		return 0, 0, fmt.Errorf("%s is not a block device", path)
+	}
+	rdev := uint64(st.Rdev)
+	return devMajor(rdev), devMinor(rdev), nil
+}
+
+func (s osSysFS) ReadMountInfo() ([]MountInfoEntry, error) {
+	path := s.mountInfoPath
+	if path == "" {
+		path = defaultMountInfoPath
+	}
+	return ReadMountInfo(path)
+}
+
+func (s osSysFS) CheckSentinel(mountTarget, relPath string) (bool, error) {
+	return checkSentinelWithOpenRoot(mountTarget, relPath)
+}
+
+// Linux dev_t encoding (matches glibc sys/sysmacros.h).
+func devMajor(dev uint64) uint32 {
+	return uint32(((dev >> 8) & 0xfff) | ((dev >> 32) & ^uint64(0xfff)))
+}
+
+func devMinor(dev uint64) uint32 {
+	return uint32((dev & 0xff) | ((dev >> 12) & ^uint64(0xff)))
+}
+
+func verifyLUKSDevice(ctx context.Context, runner Runner, devicePath string) error {
+	res, err := runner.Run(ctx, nil, "blkid", "-o", "value", "-s", "TYPE", devicePath)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("%w: blkid failed for %s", ErrNotLUKSDevice, devicePath)
+	}
+	if strings.TrimSpace(string(res.Stdout)) != "crypto_LUKS" {
+		return fmt.Errorf("%w: unexpected filesystem type on %s", ErrNotLUKSDevice, devicePath)
+	}
+	return nil
+}
+
+func isLUKSOpen(ctx context.Context, runner Runner, mapperName string) (bool, error) {
+	res, err := runner.Run(ctx, nil, "cryptsetup", "status", mapperName)
+	if err == nil && res.ExitCode == 0 {
+		return true, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return false, ctxErr
+	}
+	if res.ExitCode == -1 {
+		return false, fmt.Errorf("cryptsetup status %s failed: %w", mapperName, err)
+	}
+	return false, nil
+}
+
+func openLUKS(ctx context.Context, runner Runner, devicePath, mapperName string, passphrase []byte) error {
+	res, err := runner.Run(ctx, passphrase, "cryptsetup", "open", "--type", "luks", "--key-file", "-", devicePath, mapperName)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("cryptsetup open %s failed (exit %d)", mapperName, res.ExitCode)
+	}
+	return nil
+}
+
+func closeLUKSWithRetry(ctx context.Context, runner Runner, mapperName string, retries int, interval time.Duration) error {
+	if retries <= 0 {
+		retries = defaultRetryCount
+	}
+	var lastExit int
+	for attempt := range retries {
+		res, err := runner.Run(ctx, nil, "cryptsetup", "close", mapperName)
+		if err == nil {
+			return nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		lastExit = res.ExitCode
+		if attempt < retries-1 {
+			if err := sleepWithContext(ctx, interval); err != nil {
+				return err
+			}
+		}
+	}
+	return fmt.Errorf("%w: cryptsetup close %s failed after %d attempts (exit %d)", ErrTargetBusy, mapperName, retries, lastExit)
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}

@@ -1,0 +1,823 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/haiquand/luks-mountd/internal/config"
+)
+
+const (
+	testUUID        = "11111111-2222-3333-4444-555555555555"
+	testMapperName  = "luks-cold"
+	testMountTarget = "/mnt/cold"
+	testPassphrase  = "super-secret-luks-passphrase"
+	testToken       = "super-secret-helper-token"
+)
+
+type recordedCmd struct {
+	name  string
+	args  []string
+	stdin []byte
+}
+
+type fakeLoader struct {
+	mu      sync.Mutex
+	cfg     func() *config.DriveConfig
+	lastCfg *config.DriveConfig
+}
+
+func newFakeLoader(sentinel string) *fakeLoader {
+	return &fakeLoader{
+		cfg: func() *config.DriveConfig {
+			return &config.DriveConfig{
+				LUKSUUID:        testUUID,
+				MapperName:      testMapperName,
+				SmartDeviceType: "sat",
+				SentinelRelPath: sentinel,
+				LUKSPassphrase:  []byte(testPassphrase),
+				HelperToken:     []byte(testToken),
+			}
+		},
+	}
+}
+
+func (l *fakeLoader) Load(ctx context.Context) (*config.DriveConfig, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	c := l.cfg()
+	l.lastCfg = c
+	return c, nil
+}
+
+func (l *fakeLoader) LoadWithoutSecrets(ctx context.Context) (*config.DriveConfig, error) {
+	c, err := l.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.ClearSecrets()
+	return c, nil
+}
+
+type fakeSysFS struct {
+	mu           sync.Mutex
+	diskExists   bool
+	resolvedLink string
+	evalErr      error
+	mapperMajor  uint32
+	mapperMinor  uint32
+	mapperErr    error
+	mounts       []MountInfoEntry
+	mountErr     error
+	sentinelOK   bool
+	sentinelErr  error
+}
+
+func (s *fakeSysFS) DeviceExists(path string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.diskExists, nil
+}
+
+func (s *fakeSysFS) EvalSymlinks(path string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.evalErr != nil {
+		return "", s.evalErr
+	}
+	if s.resolvedLink != "" {
+		return s.resolvedLink, nil
+	}
+	return "/dev/sda1", nil
+}
+
+func (s *fakeSysFS) BlockDeviceNumbers(path string) (uint32, uint32, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mapperErr != nil {
+		return 0, 0, s.mapperErr
+	}
+	return s.mapperMajor, s.mapperMinor, nil
+}
+
+func (s *fakeSysFS) ReadMountInfo() ([]MountInfoEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mountErr != nil {
+		return nil, s.mountErr
+	}
+	out := make([]MountInfoEntry, len(s.mounts))
+	copy(out, s.mounts)
+	return out, nil
+}
+
+func (s *fakeSysFS) CheckSentinel(mountTarget, relPath string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sentinelOK, s.sentinelErr
+}
+
+type fakeRunner struct {
+	mu   sync.Mutex
+	cmds []recordedCmd
+	fn   func(cmd recordedCmd) (CmdResult, error)
+}
+
+func (r *fakeRunner) Run(ctx context.Context, stdin []byte, name string, args ...string) (CmdResult, error) {
+	cmd := recordedCmd{
+		name:  name,
+		args:  slices.Clone(args),
+		stdin: slices.Clone(stdin),
+	}
+	r.mu.Lock()
+	r.cmds = append(r.cmds, cmd)
+	fn := r.fn
+	r.mu.Unlock()
+	return fn(cmd)
+}
+
+func (r *fakeRunner) assertSafeCommands(t *testing.T) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, cmd := range r.cmds {
+		// Passphrase must never appear in any command argument.
+		for _, arg := range cmd.args {
+			if strings.Contains(arg, testPassphrase) {
+				t.Fatalf("passphrase leaked into command args: %s %v", cmd.name, cmd.args)
+			}
+		}
+		// umount must NEVER use -l, --lazy, or -f.
+		if cmd.name == "umount" {
+			for _, arg := range cmd.args {
+				if arg == "-l" || arg == "--lazy" || arg == "-f" {
+					t.Fatalf("forbidden umount flag %q in %v", arg, cmd.args)
+				}
+			}
+		}
+	}
+}
+
+func (r *fakeRunner) countCmd(name string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, cmd := range r.cmds {
+		if cmd.name == name {
+			n++
+		}
+	}
+	return n
+}
+
+func (r *fakeRunner) names() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, 0, len(r.cmds))
+	for _, c := range r.cmds {
+		if len(c.args) > 0 && c.name == "cryptsetup" {
+			out = append(out, "cryptsetup "+c.args[0])
+		} else {
+			out = append(out, c.name)
+		}
+	}
+	return out
+}
+
+func bindBaseEntry() MountInfoEntry {
+	return MountInfoEntry{
+		MountID:        10,
+		Major:          8,
+		Minor:          2,
+		Root:           "/share/cold",
+		MountPoint:     testMountTarget,
+		MountOptions:   []string{"rw", "relatime"},
+		OptionalFields: []string{"shared:7"},
+		FSType:         "ext4",
+		Source:         "/dev/sda2",
+		SuperOptions:   []string{"rw"},
+	}
+}
+
+func mapperMountEntry(mode string) MountInfoEntry {
+	return MountInfoEntry{
+		MountID:      99,
+		Major:        253,
+		Minor:        3,
+		Root:         "/",
+		MountPoint:   testMountTarget,
+		MountOptions: []string{mode, "noatime"},
+		FSType:       "ext4",
+		Source:       "/dev/dm-3", // alias distinct from /dev/mapper/luks-cold
+		SuperOptions: []string{"rw"},
+	}
+}
+
+func newTestManager(t *testing.T, sentinel string, sys *fakeSysFS, runner *fakeRunner) (*Manager, *fakeLoader) {
+	t.Helper()
+	loader := newFakeLoader(sentinel)
+	mgr, err := NewManager(ManagerConfig{
+		MountTarget:   testMountTarget,
+		RetryCount:    3,
+		RetryInterval: 0,
+	}, loader, runner)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.sys = sys
+	return mgr, loader
+}
+
+func TestNewManagerValidation(t *testing.T) {
+	t.Parallel()
+	loader := newFakeLoader("")
+
+	cases := []struct {
+		name   string
+		cfg    ManagerConfig
+		loader ConfigLoader
+	}{
+		{name: "nil loader", cfg: ManagerConfig{MountTarget: "/mnt/cold"}, loader: nil},
+		{name: "empty target", cfg: ManagerConfig{MountTarget: ""}, loader: loader},
+		{name: "relative target", cfg: ManagerConfig{MountTarget: "mnt/cold"}, loader: loader},
+		{name: "root target", cfg: ManagerConfig{MountTarget: "/"}, loader: loader},
+	}
+	for _, tc := range cases {
+		if _, err := NewManager(tc.cfg, tc.loader, &fakeRunner{}); !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("%s: expected ErrInvalidRequest, got %v", tc.name, err)
+		}
+	}
+}
+
+func TestManagerStatus(t *testing.T) {
+	t.Parallel()
+
+	sys := &fakeSysFS{
+		diskExists:  true,
+		mapperMajor: 253,
+		mapperMinor: 3,
+		mounts:      []MountInfoEntry{bindBaseEntry()},
+	}
+	luksOpen := false
+	runner := &fakeRunner{
+		fn: func(cmd recordedCmd) (CmdResult, error) {
+			if cmd.name == "cryptsetup" && cmd.args[0] == "status" {
+				if luksOpen {
+					return CmdResult{ExitCode: 0}, nil
+				}
+				return CmdResult{ExitCode: 4}, errors.New("inactive")
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		},
+	}
+	mgr, _ := newTestManager(t, "", sys, runner)
+
+	// Bind mount base only -> NOT considered mounted.
+	st, err := mgr.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if !st.DiskPresent || st.LUKSOpen || st.Mounted || st.MountMode != "" || st.MountTarget != testMountTarget {
+		t.Fatalf("unexpected status for bind base: %+v", st)
+	}
+
+	// LUKS open & mounted via /dev/dm-3 alias -> matched by major:minor 253:3.
+	luksOpen = true
+	sys.mounts = []MountInfoEntry{bindBaseEntry(), mapperMountEntry("ro")}
+	st, err = mgr.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if !st.DiskPresent || !st.LUKSOpen || !st.Mounted || st.MountMode != "ro" {
+		t.Fatalf("unexpected status for dm-3 mount: %+v", st)
+	}
+	runner.assertSafeCommands(t)
+}
+
+func TestManagerMountFlows(t *testing.T) {
+	t.Parallel()
+
+	t.Run("success rw over rshared bind mount", func(t *testing.T) {
+		sys := &fakeSysFS{
+			diskExists:  true,
+			mapperMajor: 253,
+			mapperMinor: 3,
+			mounts:      []MountInfoEntry{bindBaseEntry()},
+			sentinelOK:  true,
+		}
+		luksOpen := false
+		var capturedStdin []byte
+		runner := &fakeRunner{
+			fn: func(cmd recordedCmd) (CmdResult, error) {
+				switch cmd.name {
+				case "blkid":
+					return CmdResult{Stdout: []byte("crypto_LUKS\n")}, nil
+				case "cryptsetup":
+					switch cmd.args[0] {
+					case "status":
+						if luksOpen {
+							return CmdResult{ExitCode: 0}, nil
+						}
+						return CmdResult{ExitCode: 4}, errors.New("inactive")
+					case "open":
+						capturedStdin = slices.Clone(cmd.stdin)
+						luksOpen = true
+						return CmdResult{}, nil
+					}
+				case "mount":
+					sys.mounts = append(sys.mounts, mapperMountEntry("rw"))
+					return CmdResult{}, nil
+				}
+				return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+			},
+		}
+		mgr, loader := newTestManager(t, ".sentinel", sys, runner)
+		res, err := mgr.Mount(context.Background(), MountOptions{ReadOnly: false})
+		if err != nil {
+			t.Fatalf("Mount failed: %v", err)
+		}
+		if res.Status != "mounted" || res.Mode != "rw" {
+			t.Fatalf("unexpected MountResult: %+v", res)
+		}
+		if string(capturedStdin) != testPassphrase {
+			t.Fatalf("passphrase not passed via stdin")
+		}
+		if loader.lastCfg.LUKSPassphrase != nil || loader.lastCfg.HelperToken != nil {
+			t.Fatal("expected ClearSecrets to be called by Mount")
+		}
+		runner.assertSafeCommands(t)
+	})
+
+	t.Run("disk missing", func(t *testing.T) {
+		sys := &fakeSysFS{diskExists: false}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) { return CmdResult{}, nil }}
+		mgr, _ := newTestManager(t, "", sys, runner)
+		if _, err := mgr.Mount(context.Background(), MountOptions{}); !errors.Is(err, ErrTargetDiskNotPresent) {
+			t.Fatalf("expected ErrTargetDiskNotPresent, got %v", err)
+		}
+	})
+
+	t.Run("not luks device", func(t *testing.T) {
+		sys := &fakeSysFS{diskExists: true}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			return CmdResult{Stdout: []byte("ext4\n")}, nil
+		}}
+		mgr, _ := newTestManager(t, "", sys, runner)
+		if _, err := mgr.Mount(context.Background(), MountOptions{}); !errors.Is(err, ErrNotLUKSDevice) {
+			t.Fatalf("expected ErrNotLUKSDevice, got %v", err)
+		}
+	})
+
+	t.Run("third party occupied", func(t *testing.T) {
+		sys := &fakeSysFS{
+			diskExists:  true,
+			mapperMajor: 253,
+			mapperMinor: 3,
+			mounts: []MountInfoEntry{{
+				MountID:      5,
+				Major:        8,
+				Minor:        99,
+				Root:         "/",
+				MountPoint:   testMountTarget,
+				MountOptions: []string{"rw"},
+			}},
+		}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			if cmd.name == "blkid" {
+				return CmdResult{Stdout: []byte("crypto_LUKS\n")}, nil
+			}
+			return CmdResult{ExitCode: 4}, errors.New("inactive")
+		}}
+		mgr, _ := newTestManager(t, "", sys, runner)
+		if _, err := mgr.Mount(context.Background(), MountOptions{}); !errors.Is(err, ErrMountTargetOccupied) {
+			t.Fatalf("expected ErrMountTargetOccupied, got %v", err)
+		}
+	})
+
+	t.Run("idempotent already mounted and mode mismatch", func(t *testing.T) {
+		sys := &fakeSysFS{
+			diskExists:  true,
+			mapperMajor: 253,
+			mapperMinor: 3,
+			mounts:      []MountInfoEntry{bindBaseEntry(), mapperMountEntry("rw")},
+		}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			if cmd.name == "blkid" {
+				return CmdResult{Stdout: []byte("crypto_LUKS\n")}, nil
+			}
+			if cmd.name == "cryptsetup" && cmd.args[0] == "status" {
+				return CmdResult{ExitCode: 0}, nil
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+		mgr, _ := newTestManager(t, "", sys, runner)
+
+		res, err := mgr.Mount(context.Background(), MountOptions{ReadOnly: false})
+		if err != nil || res.Status != "already_mounted" || res.Mode != "rw" {
+			t.Fatalf("expected already_mounted rw, got (%+v, %v)", res, err)
+		}
+		if _, err := mgr.Mount(context.Background(), MountOptions{ReadOnly: true}); !errors.Is(err, ErrMountModeMismatch) {
+			t.Fatalf("expected ErrMountModeMismatch, got %v", err)
+		}
+		runner.assertSafeCommands(t)
+	})
+
+	t.Run("mount failure rolls back close when opened here", func(t *testing.T) {
+		sys := &fakeSysFS{diskExists: true, mapperMajor: 253, mapperMinor: 3}
+		luksOpen := false
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			switch cmd.name {
+			case "blkid":
+				return CmdResult{Stdout: []byte("crypto_LUKS\n")}, nil
+			case "cryptsetup":
+				switch cmd.args[0] {
+				case "status":
+					if luksOpen {
+						return CmdResult{ExitCode: 0}, nil
+					}
+					return CmdResult{ExitCode: 4}, errors.New("inactive")
+				case "open":
+					luksOpen = true
+					return CmdResult{}, nil
+				case "close":
+					luksOpen = false
+					return CmdResult{}, nil
+				}
+			case "mount":
+				return CmdResult{ExitCode: 32}, errors.New("mount failed")
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+		mgr, _ := newTestManager(t, "", sys, runner)
+		if _, err := mgr.Mount(context.Background(), MountOptions{}); err == nil {
+			t.Fatal("expected mount error")
+		}
+		if luksOpen {
+			t.Fatal("expected LUKS to be closed on rollback")
+		}
+		want := []string{"blkid", "cryptsetup status", "cryptsetup open", "mount", "cryptsetup close"}
+		if !slices.Equal(runner.names(), want) {
+			t.Fatalf("cmd order = %v, want %v", runner.names(), want)
+		}
+		runner.assertSafeCommands(t)
+	})
+
+	t.Run("sentinel missing rolls back umount then close", func(t *testing.T) {
+		sys := &fakeSysFS{
+			diskExists:  true,
+			mapperMajor: 253,
+			mapperMinor: 3,
+			sentinelOK:  false,
+		}
+		luksOpen := false
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			switch cmd.name {
+			case "blkid":
+				return CmdResult{Stdout: []byte("crypto_LUKS\n")}, nil
+			case "cryptsetup":
+				switch cmd.args[0] {
+				case "status":
+					if luksOpen {
+						return CmdResult{ExitCode: 0}, nil
+					}
+					return CmdResult{ExitCode: 4}, errors.New("inactive")
+				case "open":
+					luksOpen = true
+					return CmdResult{}, nil
+				case "close":
+					luksOpen = false
+					return CmdResult{}, nil
+				}
+			case "mount":
+				sys.mounts = []MountInfoEntry{mapperMountEntry("rw")}
+				return CmdResult{}, nil
+			case "umount":
+				sys.mounts = nil
+				return CmdResult{}, nil
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+		mgr, _ := newTestManager(t, ".sentinel", sys, runner)
+		if _, err := mgr.Mount(context.Background(), MountOptions{}); !errors.Is(err, ErrSentinelMissing) {
+			t.Fatalf("expected ErrSentinelMissing, got %v", err)
+		}
+		want := []string{"blkid", "cryptsetup status", "cryptsetup open", "mount", "umount", "cryptsetup close"}
+		if !slices.Equal(runner.names(), want) {
+			t.Fatalf("cmd order = %v, want %v", runner.names(), want)
+		}
+		runner.assertSafeCommands(t)
+	})
+
+	t.Run("sentinel missing does not close pre-existing open mapper", func(t *testing.T) {
+		sys := &fakeSysFS{
+			diskExists:  true,
+			mapperMajor: 253,
+			mapperMinor: 3,
+			sentinelOK:  false,
+		}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			switch cmd.name {
+			case "blkid":
+				return CmdResult{Stdout: []byte("crypto_LUKS\n")}, nil
+			case "cryptsetup":
+				if cmd.args[0] == "status" {
+					return CmdResult{ExitCode: 0}, nil
+				}
+				return CmdResult{}, fmt.Errorf("unexpected cryptsetup %v", cmd.args)
+			case "mount":
+				sys.mounts = []MountInfoEntry{mapperMountEntry("rw")}
+				return CmdResult{}, nil
+			case "umount":
+				sys.mounts = nil
+				return CmdResult{}, nil
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+		mgr, _ := newTestManager(t, ".sentinel", sys, runner)
+		if _, err := mgr.Mount(context.Background(), MountOptions{}); !errors.Is(err, ErrSentinelMissing) {
+			t.Fatalf("expected ErrSentinelMissing, got %v", err)
+		}
+		want := []string{"blkid", "cryptsetup status", "mount", "umount"}
+		if !slices.Equal(runner.names(), want) {
+			t.Fatalf("cmd order = %v, want %v", runner.names(), want)
+		}
+		runner.assertSafeCommands(t)
+	})
+}
+
+func TestManagerRemountRO(t *testing.T) {
+	t.Parallel()
+
+	t.Run("success", func(t *testing.T) {
+		sys := &fakeSysFS{
+			mapperMajor: 253,
+			mapperMinor: 3,
+			mounts:      []MountInfoEntry{bindBaseEntry(), mapperMountEntry("rw")},
+		}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			switch cmd.name {
+			case "cryptsetup":
+				return CmdResult{ExitCode: 0}, nil
+			case "sync":
+				if !slices.Equal(cmd.args, []string{"-f", testMountTarget}) {
+					t.Errorf("unexpected sync args: %v", cmd.args)
+				}
+				return CmdResult{}, nil
+			case "umount":
+				sys.mounts = []MountInfoEntry{bindBaseEntry()}
+				return CmdResult{}, nil
+			case "mount":
+				if !strings.Contains(cmd.args[1], "ro") {
+					t.Errorf("expected ro mount option, got %v", cmd.args)
+				}
+				sys.mounts = []MountInfoEntry{bindBaseEntry(), mapperMountEntry("ro")}
+				return CmdResult{}, nil
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+		mgr, _ := newTestManager(t, "", sys, runner)
+		res, err := mgr.RemountRO(context.Background())
+		if err != nil {
+			t.Fatalf("RemountRO failed: %v", err)
+		}
+		if res.Status != "remounted" || res.Mode != "ro" {
+			t.Fatalf("unexpected RemountResult: %+v", res)
+		}
+		want := []string{"cryptsetup status", "sync", "umount", "mount"}
+		if !slices.Equal(runner.names(), want) {
+			t.Fatalf("cmd order = %v, want %v", runner.names(), want)
+		}
+		runner.assertSafeCommands(t)
+	})
+
+	t.Run("bind base only returns ErrNotMounted and never unmounts", func(t *testing.T) {
+		sys := &fakeSysFS{
+			mapperMajor: 253,
+			mapperMinor: 3,
+			mounts:      []MountInfoEntry{bindBaseEntry()},
+		}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			if cmd.name == "cryptsetup" && cmd.args[0] == "status" {
+				return CmdResult{ExitCode: 0}, nil
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+		mgr, _ := newTestManager(t, "", sys, runner)
+		if _, err := mgr.RemountRO(context.Background()); !errors.Is(err, ErrNotMounted) {
+			t.Fatalf("expected ErrNotMounted, got %v", err)
+		}
+		if runner.countCmd("umount") != 0 {
+			t.Fatal("must never unmount bind mount base")
+		}
+	})
+}
+
+func TestManagerUnmount(t *testing.T) {
+	t.Parallel()
+
+	t.Run("normal unmount preserves bind base", func(t *testing.T) {
+		sys := &fakeSysFS{
+			mapperMajor: 253,
+			mapperMinor: 3,
+			mounts:      []MountInfoEntry{bindBaseEntry(), mapperMountEntry("rw")},
+		}
+		luksOpen := true
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			switch cmd.name {
+			case "cryptsetup":
+				if cmd.args[0] == "status" {
+					if luksOpen {
+						return CmdResult{ExitCode: 0}, nil
+					}
+					return CmdResult{ExitCode: 4}, errors.New("inactive")
+				}
+				luksOpen = false
+				return CmdResult{}, nil
+			case "sync":
+				return CmdResult{}, nil
+			case "umount":
+				sys.mounts = []MountInfoEntry{bindBaseEntry()}
+				return CmdResult{}, nil
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+		mgr, _ := newTestManager(t, "", sys, runner)
+
+		res, err := mgr.Unmount(context.Background())
+		if err != nil || res.Status != "unmounted" {
+			t.Fatalf("Unmount = (%+v, %v), want unmounted", res, err)
+		}
+		if len(sys.mounts) != 1 || sys.mounts[0].Root != "/share/cold" {
+			t.Fatalf("bind mount base should remain intact, got %+v", sys.mounts)
+		}
+
+		// Second call is strictly idempotent and must NEVER unmount bind base.
+		res, err = mgr.Unmount(context.Background())
+		if err != nil || res.Status != "already_unmounted" {
+			t.Fatalf("second Unmount = (%+v, %v), want already_unmounted", res, err)
+		}
+		if runner.countCmd("umount") != 1 {
+			t.Fatalf("expected exactly 1 umount call total, got %d", runner.countCmd("umount"))
+		}
+		runner.assertSafeCommands(t)
+	})
+
+	t.Run("target busy exhausts 3 retries and does not close luks", func(t *testing.T) {
+		sys := &fakeSysFS{
+			mapperMajor: 253,
+			mapperMinor: 3,
+			mounts:      []MountInfoEntry{mapperMountEntry("rw")},
+		}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			switch cmd.name {
+			case "cryptsetup":
+				if cmd.args[0] == "status" {
+					return CmdResult{ExitCode: 0}, nil
+				}
+				t.Errorf("cryptsetup close must not run while still mounted")
+				return CmdResult{}, nil
+			case "sync":
+				return CmdResult{}, nil
+			case "umount":
+				return CmdResult{ExitCode: 32, Stderr: []byte("target is busy")}, errors.New("busy")
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+		mgr, _ := newTestManager(t, "", sys, runner)
+		if _, err := mgr.Unmount(context.Background()); !errors.Is(err, ErrTargetBusy) {
+			t.Fatalf("expected ErrTargetBusy, got %v", err)
+		}
+		if got := runner.countCmd("umount"); got != 3 {
+			t.Fatalf("expected 3 umount retries, got %d", got)
+		}
+		runner.assertSafeCommands(t)
+	})
+
+	t.Run("does not unmount when third party is stacked on top", func(t *testing.T) {
+		thirdParty := MountInfoEntry{
+			MountID:      120,
+			Major:        8,
+			Minor:        50,
+			Root:         "/",
+			MountPoint:   testMountTarget,
+			MountOptions: []string{"rw"},
+		}
+		sys := &fakeSysFS{
+			mapperMajor: 253,
+			mapperMinor: 3,
+			mounts:      []MountInfoEntry{bindBaseEntry(), mapperMountEntry("rw"), thirdParty},
+		}
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			if cmd.name == "cryptsetup" && cmd.args[0] == "status" {
+				return CmdResult{ExitCode: 4}, errors.New("inactive")
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+		mgr, _ := newTestManager(t, "", sys, runner)
+		res, err := mgr.Unmount(context.Background())
+		if err != nil || res.Status != "already_unmounted" {
+			t.Fatalf("expected already_unmounted, got (%+v, %v)", res, err)
+		}
+		if runner.countCmd("umount") != 0 {
+			t.Fatal("must not unmount third-party mount stacked on top")
+		}
+		runner.assertSafeCommands(t)
+	})
+
+	t.Run("umount succeeds on third attempt and closes luks", func(t *testing.T) {
+		sys := &fakeSysFS{
+			mapperMajor: 253,
+			mapperMinor: 3,
+			mounts:      []MountInfoEntry{mapperMountEntry("rw")},
+		}
+		umountAttempts := 0
+		luksOpen := true
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			switch cmd.name {
+			case "cryptsetup":
+				if cmd.args[0] == "status" {
+					if luksOpen {
+						return CmdResult{ExitCode: 0}, nil
+					}
+					return CmdResult{ExitCode: 4}, errors.New("inactive")
+				}
+				luksOpen = false
+				return CmdResult{}, nil
+			case "sync":
+				return CmdResult{}, nil
+			case "umount":
+				umountAttempts++
+				if umountAttempts < 3 {
+					return CmdResult{ExitCode: 32}, errors.New("busy")
+				}
+				sys.mounts = nil
+				return CmdResult{}, nil
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+		mgr, _ := newTestManager(t, "", sys, runner)
+		res, err := mgr.Unmount(context.Background())
+		if err != nil || res.Status != "unmounted" {
+			t.Fatalf("Unmount = (%+v, %v), want unmounted", res, err)
+		}
+		if umountAttempts != 3 || luksOpen {
+			t.Fatalf("expected 3 umount attempts and closed LUKS, got attempts=%d open=%v", umountAttempts, luksOpen)
+		}
+		runner.assertSafeCommands(t)
+	})
+
+	t.Run("close luks retries 3 times and returns ErrTargetBusy", func(t *testing.T) {
+		sys := &fakeSysFS{
+			mapperMajor: 253,
+			mapperMinor: 3,
+			mounts:      nil,
+		}
+		closeAttempts := 0
+		runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+			if cmd.name == "cryptsetup" && cmd.args[0] == "status" {
+				return CmdResult{ExitCode: 0}, nil
+			}
+			if cmd.name == "cryptsetup" && cmd.args[0] == "close" {
+				closeAttempts++
+				return CmdResult{ExitCode: 5}, errors.New("busy")
+			}
+			return CmdResult{}, fmt.Errorf("unexpected cmd %s %v", cmd.name, cmd.args)
+		}}
+		mgr, _ := newTestManager(t, "", sys, runner)
+		if _, err := mgr.Unmount(context.Background()); !errors.Is(err, ErrTargetBusy) {
+			t.Fatalf("expected ErrTargetBusy, got %v", err)
+		}
+		if closeAttempts != 3 {
+			t.Fatalf("expected 3 cryptsetup close attempts, got %d", closeAttempts)
+		}
+		runner.assertSafeCommands(t)
+	})
+}
+
+func TestManagerOpMuTryLockBusy(t *testing.T) {
+	t.Parallel()
+
+	sys := &fakeSysFS{diskExists: true}
+	runner := &fakeRunner{fn: func(cmd recordedCmd) (CmdResult, error) {
+		return CmdResult{}, nil
+	}}
+	mgr, _ := newTestManager(t, "", sys, runner)
+
+	mgr.opMu.Lock()
+	defer mgr.opMu.Unlock()
+
+	if _, err := mgr.Mount(context.Background(), MountOptions{}); !errors.Is(err, ErrOperationInProgress) {
+		t.Fatalf("Mount while locked: expected ErrOperationInProgress, got %v", err)
+	}
+	if _, err := mgr.RemountRO(context.Background()); !errors.Is(err, ErrOperationInProgress) {
+		t.Fatalf("RemountRO while locked: expected ErrOperationInProgress, got %v", err)
+	}
+	if _, err := mgr.Unmount(context.Background()); !errors.Is(err, ErrOperationInProgress) {
+		t.Fatalf("Unmount while locked: expected ErrOperationInProgress, got %v", err)
+	}
+}

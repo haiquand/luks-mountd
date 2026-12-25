@@ -1,0 +1,5 @@
+creation_rules:
+  - path_regex: '.*\.sops\.ya?ml$'
+    encrypted_regex: '^(luks_uuid|mapper_name|smart_device_type|sentinel_rel_path|luks_passphrase|helper_token)$'
+    age: >-
+      age1replacewithyourpublicrecipientkey00000000000000000000000000000
